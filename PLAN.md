@@ -146,6 +146,9 @@ real-time plane's timing report is unaffected.
 
 ### P2 — Ethernet management plane and the L8 pixel mirror
 
+> **Blocked on hardware (confirmed 2026-12-05).** The board carries no Ethernet PHY and no RJ45 socket — verified against `LXB723ZG-P1原理图.pdf`: 14 annotated blocks, none of them Ethernet, and no PHY part number among the 15 ICs. RMII pins *are* broken out on the 2×30 headers, so an external LAN8720/DP83848 module plus a 50 MHz REF_CLK would make it possible. Until that hardware exists this phase cannot start, and writing lwIP against an assumed PHY would repeat the "advance on an unverified assumption" mistake that already cost time in this project.
+
+
 **What it does**: lets a headless device still be seen.
 
 **Three remote views over one data model**

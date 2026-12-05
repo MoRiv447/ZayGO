@@ -39,6 +39,7 @@ Values read straight out of the chip take priority over any documentation:
 | TF card | SDMMC1 (`PC8`~`PC12`, `PD2`) | |
 | DCMI camera | `PG9`/`PG10`/`PG11`, `PC6`/`PC7`, `PD3` | |
 | Crystals | **HSE 25MHz** (PH0/PH1) + LSE 32.768kHz | Basis for later PLL configuration up to 550MHz |
+| **Ethernet** | — | **Absent.** No PHY, no RJ45 on the sheet; RMII pins are on the headers if an external module is ever wanted |
 | Power | +5V in → **RY3420** (U13, buck: IN/EN/FB/SW) → 3.3V | Two +5V pins broken out on the headers |
 
 ### Three corrections to earlier project assumptions
@@ -500,7 +501,7 @@ STM32 LTDC manual (applies to H7 / N6):
 | USB Host hardware | **Deferred**. The P0–P2 phases use the serial CLI and Ethernet web; no mouse needed |
 | USB Host input abstraction | **Fix it now**: a unified `InputEvent` stream, so adding a mouse or touch is just another Source with zero UI changes |
 | H723 core board pin usage | **To check**: is PA11/PA12 taken by CAN1, is PA9 taken by the debug serial |
-| Ethernet | If the core board carries a PHY + RJ45 (some STM32H743 boards use YT8512C / DP83848), a cable is all it takes — no extra hardware |
+| **Ethernet** | **Not on this board — confirmed against the schematic** (`LXB723ZG-P1原理图.pdf`). The sheet has 14 annotated blocks: MCU, filter caps, crystals, analog/reference voltage, SWD+USART1, BOOT0/reset, 3V3 supply, W25Q64 flash, USB, IO headers, TF card, SPI LCD, DCMI. **There is no Ethernet block, no PHY, no RJ45.** Component part numbers confirm it: W25Q64, TYPE-C16PIN, XDFP-0090-012, AFC01-S24FCA-00, RY3420, BLM18PG121SN1D, BAT54C — no PHY. **However the RMII pins are broken out** on the 2×30 headers (`PA1 PA2 PA7 PC1 PC4 PC5 PB12 PB13`), so an external LAN8720/DP83848 module on jumper wires is feasible. Note the extra 50 MHz REF_CLK that RMII needs |
 
 ---
 
