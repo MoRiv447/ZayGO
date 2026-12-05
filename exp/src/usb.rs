@@ -48,6 +48,22 @@ const GCCFG: usize = 0x038;
 const DCFG: usize = 0x800;
 const DCTL: usize = 0x804;
 const DSTS: usize = 0x808;
+const DIEPMSK: usize = 0x810;
+const DOEPMSK: usize = 0x814;
+const DAINT: usize = 0x818;
+const DAINTMSK: usize = 0x81C;
+const DIEPCTL0: usize = 0x900;
+const DIEPINT0: usize = 0x908;
+const DIEPTSIZ0: usize = 0x910;
+const DOEPCTL0: usize = 0xB00;
+const DOEPINT0: usize = 0xB08;
+const DOEPTSIZ0: usize = 0xB10;
+const GRXSTSR: usize = 0x01C;
+const GRXSTSP: usize = 0x020;
+const GRXFSIZ: usize = 0x024;
+const GNPTXFSIZ: usize = 0x028;
+const FIFO0: usize = 0x1000;
+const DTXFSTS0: usize = 0x918;
 
 const CR_HSI48ON: u32 = 1 << 12;
 const CR_HSI48RDY: u32 = 1 << 13;
@@ -66,6 +82,40 @@ const GCCFG_VBDEN: u32 = 1 << 21;
 const DCTL_SDIS: u32 = 1 << 1;
 const GRSTCTL_CSRST: u32 = 1 << 0;
 const GRSTCTL_AHBIDLE: u32 = 1 << 31;
+const GRSTCTL_RXFFLSH: u32 = 1 << 4;
+const GRSTCTL_TXFFLSH: u32 = 1 << 5;
+const GRSTCTL_TXFNUM_MASK: u32 = 0x1F << 6;
+
+// 端点控制位（头文件已查证）
+const DIEPCTL_USBAEP: u32 = 1 << 15;
+const DIEPCTL_EPENA: u32 = 1 << 31;
+const DOEPCTL_USBAEP: u32 = 1 << 15;
+/// EP0 最大包长（全速允许 8/16/32/64）。
+const EP0_MPS: u32 = 64;
+const DIEPCTL_CNAK: u32 = 1 << 26;
+const DOEPCTL_EPENA: u32 = 1 << 31;
+const DOEPCTL_CNAK: u32 = 1 << 26;
+const DIEPINT_XFRC: u32 = 1 << 0;
+const DOEPINT_XFRC: u32 = 1 << 0;
+const DOEPINT_STUP: u32 = 1 << 3;
+
+// `*TSIZ0` 的字段位没有宏，取自 Synopsys OTG 数据手册（非 stm32h723xx.h）：
+//   DIEPTSIZ0: XFRSIZ[6:0], PKTCNT[20:19]
+//   DOEPTSIZ0: XFRSIZ[6:0], PKTCNT[19], STUPCNT[30:29]
+const TSIZ_XFRSIZ_MASK: u32 = 0x7F;
+const DIEPTSIZ_PKTCNT1: u32 = 1 << 19;
+const DOEPTSIZ_PKTCNT1: u32 = 1 << 19;
+const DOEPTSIZ_STUPCNT1: u32 = 1 << 29;
+const DOEPTSIZ_STUPCNT3: u32 = 0b11 << 29;
+
+// GINTSTS / GINTMSK（头文件已查证）
+const INT_SOF: u32 = 1 << 3;
+const INT_RXFLVL: u32 = 1 << 4;
+const INT_USBSUSP: u32 = 1 << 11;
+const INT_USBRST: u32 = 1 << 12;
+const INT_ENUMDNE: u32 = 1 << 13;
+const INT_IEPINT: u32 = 1 << 18;
+const INT_OEPINT: u32 = 1 << 19;
 
 #[inline(always)]
 fn rd(addr: usize) -> u32 {
@@ -163,8 +213,9 @@ pub fn init_device() -> Result<(), &'static str> {
     }
     STAGE.store(STAGE_CORE, Ordering::Relaxed);
 
-    // 6) 接上总线：清 SDIS。此后主机开始发 SETUP（要设备描述符）。
-    //    我们还没有描述符，所以主机会报错 —— 那是预期现象，也是 Stage 1 的判据。
+    // 6) 接上总线：清 SDIS。此后主机会开始发 SETUP 请求设备描述符。
+    //    Stage 1 没有描述符，所以主机会报错（实测 err=43「设备描述符请求失败」）——
+    //    那正是 Stage 1 的判据：电气与时钟链路是通的。
     modify(USB + DCTL, DCTL_SDIS, 0);
     // DSTS.b3..b1 = 枚举速度；b0 = 挂起
     DSTS_AFTER.store(rd(USB + DSTS), Ordering::Relaxed);

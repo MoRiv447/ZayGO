@@ -619,3 +619,49 @@ core reset, connect) so that any later failure can only be in the descriptors or
 The one trap worth naming: **`PWR_CR3.USB33DEN`**. Without the internal USB regulator enabled, the
 PHY has no supply and the bus shows nothing at all — a symptom indistinguishable from "my code never
 ran". It is the first thing Stage 1 does, and it waits for `USB33RDY` rather than assuming.
+
+### Stage 2 attempt: EP0 does not latch its packet size
+
+Stage 2 was implemented — descriptors, EP0 control transfers, `SET_ADDRESS`, `SET_CONFIGURATION` — and
+it got far enough to prove several things, then stopped at a hardware behaviour that needs the
+reference manual to resolve. It was **reverted**; only Stage 1 remains in the tree.
+
+**What it proved**
+
+| Observation | Meaning |
+|---|---|
+| Windows reported *"Unknown USB device (Device Descriptor Request Failed)"*, `err = 43` | the device is on the bus and the host is talking to it |
+| `setups = 3`, `last_req bmReq=0x80 bRequest=0x06`, `last_wLength = 64` | SETUP packets arrive and are parsed correctly — the host is asking for the device descriptor |
+| `DIEPTSIZ0 = 0x00080012` | the 18-byte transfer is armed correctly (XFRSIZ=18, PKTCNT=1) |
+
+**Where it stopped**
+
+| Register | Value | Problem |
+|---|---|---|
+| `DIEPCTL0` | `0x80008000` | `EPENA` and `USBAEP` set, but **`MPSIZ = 0`** — endpoint width zero, so nothing can be transmitted |
+| `DTXFSTS0` | `0x00000000` | the TX FIFO holds nothing; the descriptor never entered it |
+
+**What was ruled out**
+
+- Register offsets are correct, checked against the vendor header: `USB_OTG_DEVICE_BASE = 0x800`,
+  `USB_OTG_IN_ENDPOINT_BASE = 0x900`, and `USB_OTG_DIEPCTL_MPSIZ` is bits `[10:0]`.
+- Writing `MPSIZ` both in the same write as `EPENA` and in a separate pre-write made no difference.
+- Global registers *do* latch: `GUSBCFG` reads back exactly what was written
+  (`0x40001440`, `FDMOD` + `PHYSEL`). So the core is clocked and writable in general.
+
+**The unresolved oddity**
+
+A direct bit probe of `DIEPCTL0` from the host:
+
+| written | reads back |
+|---|---|
+| `0x00008040` | `0x80008000` |
+| `0x000081FF` | `0x80008003` |
+| `0x0000C000` | `0x8000C000` |
+
+`MPSIZ` accepts `0x3` but not `0x40`, and `EPENA` (bit 31) sets itself on every write. That is not the
+behaviour of a normal endpoint control register, and guessing at it further would be exactly the
+"advance on an unverified assumption" this project keeps paying for. **Next step: check the
+USB_OTG endpoint register semantics in RM0468** — specifically whether endpoint configuration must be
+written while the core is soft-disconnected, and whether `EPENA` self-setting indicates the core is
+in a state it has not left.

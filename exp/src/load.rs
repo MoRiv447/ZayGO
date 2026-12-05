@@ -86,6 +86,7 @@ pub fn advance_stage() -> bool {
 /// 这样抢占点足够密集，才能测到真实的响应延迟分布。
 #[inline(never)]
 pub fn load_iteration() {
+
     match mode() {
         Mode::Idle => {
             // 原本这里用 `wfi()` 表示"完全空闲"。实测这条路走不通：
