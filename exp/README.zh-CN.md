@@ -740,3 +740,63 @@ DIEPCTL0  0x80008000      MPSIZ 仍是 0
 更糟的是，CPU 之所以看起来"冻结"，是因为 panic 处理器里用了 `bkpt()`，
 于是 panic 和死机无法区分，核还被留在 halt 状态。现在处理器改成先闪灯、再走串口打印、
 最后 `wfi` 空转 —— 不用 `bkpt`，panic 就不会再冒充"板子死了"。
+
+
+### 根因：特性开关选错
+
+卡点不在固件，也不在硬件。`synopsys-usb-otg` 把**整个 PHY 选择逻辑**放在
+`#[cfg(feature = "hs")]` 后面：
+
+```rust
+#[cfg(feature = "hs")]
+match self.peripheral.phy_type() {
+    PhyType::InternalFullSpeed => {
+        modify_reg!(otg_global, regs.global(), GUSBCFG, PHYSEL: 1); // 选内部 FS PHY
+    }
+    ...
+```
+
+用 `feature = "fs"` 编译，这一段**根本不存在** —— `GUSBCFG.PHYSEL` 从未置 1，核停在 ULPI 接口上，
+而这块板没有 ULPI PHY。于是核软复位永远完不成，驱动就死等 `while CSRST == 1 {}`。
+
+`fs` 特性是给**纯 FS 核**（F4 的 `OTG_FS`）用的，它的 FIFO 尺寸寄存器是 `DIEPTXF0`。
+而这颗芯片的 `USB1_OTG_HS` 是 **HS 核跑 FS 模式**，必须用 `hs` 特性（FIFO 用 `GNPTXFSIZ`）。
+换成 `hs` + `HIGH_SPEED = false` + `PhyType::InternalFullSpeed` 之后，`PHYSEL` 正确置位，
+后面全部迎刃而解。
+
+### 怎么定位到的
+
+PG7 上打阶段标记，每个 2ms 长（第一次用的背靠背翻转太短，1MS/s 采不到 —— **标记必须长过仪器分辨率**）：
+
+| 标记 | 含义 | 观察 |
+|---|---|---|
+| A | 进入 `init()` | 有脉冲 |
+| B | `UsbBus::new` 返回 | 有脉冲 |
+| C | `SerialPort::new` 返回 | 有脉冲 |
+| D | 描述符构建返回 | **从未出现** |
+
+所以卡在 `build()` → `alloc()` → `bus.enable()` 里。此时读 `GRSTCTL` 得到 `0x80008001`：
+**`CSRST = 1`** —— 核软复位没有完成。对照驱动源码，找到唯一对这个位的无界等待，
+而它上面正好是那段 `#[cfg(feature = "hs")]` 的 PHY 配置块；
+再读 `GUSBCFG` 得 `0x40001410`，**bit6（PHYSEL）为 0**。两条线索合上。
+
+### 端到端验证
+
+```
+usbup                          -> ok, CDC started
+/stat/usb                      -> enumerated  true
+Windows                        -> "USB 串行设备 (COM32)"  err=0
+主机写 "hello-from-host"        -> rx_bytes 15
+                               -> last_rx_hex 68 65 6c 6c 6f 2d 66 72 6f 6d 2d 68 6f 73 74
+```
+
+字节完全一致，所以这是**数据通路**通了，不只是枚举。
+
+### 两条值得留着的教训
+
+**一个特性开关可以抹掉整块初始化。** `fs` 与 `hs` 不只是调参数，它们**增删代码**。
+选错特性不会编译报错，只会静默少一步 —— 而它的症状（复位永远完不成）离原因很远。
+
+**阶段标记必须长过仪器。** 第一次定位用的是背靠背的 `set(true)`/`set(false)`，
+低电平只有几个时钟周期，1MS/s 根本看不见；于是那唯一一个上升沿被我读成"卡在 B"，
+而实际上 B、C 都已经过去了。

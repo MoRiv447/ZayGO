@@ -48,6 +48,19 @@ fn modify(a: usize, mask: u32, v: u32) {
     wr(a, (rd(a) & !mask) | (v & mask));
 }
 
+/// 阶段标记：高电平持续约 2ms，然后拉低约 2ms。
+///
+/// 之前只做 `set(true); ...; set(false); set(true);` 背靠背翻转，
+/// 低电平只维持几个时钟周期 —— 1MS/s 的采样完全看不见，
+/// 于是"只抓到一个上升沿"被我误读成"卡在第一阶段"。
+/// **标记必须长到仪器能看见，否则测的是仪器不是固件。**
+fn mark() {
+    crate::pin::set(true);
+    cortex_m::asm::delay(128_000); // 64MHz 下约 2ms
+    crate::pin::set(false);
+    cortex_m::asm::delay(128_000);
+}
+
 /// 这个板子的 OTG 实例（PA11/PA12 接的就是它）。
 pub struct UsbPeriph;
 
@@ -113,6 +126,11 @@ static READY: AtomicBool = AtomicBool::new(false);
 pub static RX_BYTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub static TX_BYTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub static ENUMERATED: AtomicBool = AtomicBool::new(false);
+/// 最近一次读到的长度与内容（前 16 字节），供 /stat/usb 判读
+pub static LAST_RX_LEN: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+pub static LAST_RX: [core::sync::atomic::AtomicU32; 16] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
 /// 描述符构建失败（1 = 字符串超长等）
 pub static BUILD_ERR: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
@@ -125,10 +143,9 @@ pub fn init() {
     //   阶段 B：UsbBus::new（内部会调 UsbPeripheral::enable → 时钟/稳压器）
     //   阶段 C：SerialPort::new（分配 3 个端点）
     //   阶段 D：描述符构建
-    crate::pin::set(true);
+    mark(); // A：进入 init()
     unsafe {
         if BUS.is_some() {
-            crate::pin::set(false);
             return;
         }
         // 注意：UsbBus::new 内部会调用 UsbPeripheral::enable()，
@@ -137,14 +154,12 @@ pub fn init() {
         let mem: &'static mut [u32] = &mut *core::ptr::addr_of_mut!(EP_MEMORY);
         // B: 库构造（含 enable：HSI48/USBSEL/稳压器/内核复位）
         BUS = Some(UsbBus::new(UsbPeriph, mem));
-        crate::pin::set(false);
-        crate::pin::set(true);
+        mark(); // B 完成
 
         let bus = BUS.as_ref().unwrap();
         // C: 端点分配（失败会让 usb-device 无限找空闲端点）
         SERIAL = Some(SerialPort::new(bus));
-        crate::pin::set(false);
-        crate::pin::set(true);
+        mark(); // C 完成
         let serial = SERIAL.as_mut().unwrap();
 
         // 不用 expect：panic 后会阻塞在 RTT 打印上，整个固件看起来"卡死"，
@@ -165,7 +180,7 @@ pub fn init() {
             }
         }
         let _ = serial;
-        crate::pin::set(false);
+        mark(); // D：描述符构建完成
     }
     READY.store(true, Ordering::Relaxed);
 }
@@ -180,10 +195,27 @@ pub fn poll() {
             return;
         };
         if dev.poll(&mut [serial]) {
-            if dev.state() == usb_device::device::UsbDeviceState::Configured {
-                ENUMERATED.store(true, Ordering::Relaxed);
-            } else {
-                ENUMERATED.store(false, Ordering::Relaxed);
+            ENUMERATED.store(
+                dev.state() == usb_device::device::UsbDeviceState::Configured,
+                Ordering::Relaxed,
+            );
+        }
+        // 把 usbd-serial 的内部缓冲区排空。
+        //
+        // 不排空的话，主机发来的字节会一直躺在库里：rx_bytes 永远是 0，
+        // 现象是「看起来没收到」，实际只是没人去取。
+        // 这一步也是后面把 Console 接到 USB 的前提。
+        let mut buf = [0u8; 64];
+        loop {
+            match serial.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    RX_BYTES.fetch_add(n as u32, Ordering::Relaxed);
+                    LAST_RX_LEN.store(n as u32, Ordering::Relaxed);
+                    for i in 0..n.min(16) {
+                        LAST_RX[i].store(buf[i] as u32, Ordering::Relaxed);
+                    }
+                }
+                _ => break,
             }
         }
     }
@@ -242,6 +274,16 @@ pub fn report(w: &mut dyn core::fmt::Write) {
         "tx_bytes      {}",
         TX_BYTES.load(Ordering::Relaxed)
     );
+    let _ = writeln!(w, "last_rx_len   {}", LAST_RX_LEN.load(Ordering::Relaxed));
+    let n = LAST_RX_LEN.load(Ordering::Relaxed).min(16) as usize;
+    {
+        use core::fmt::Write as _;
+        let _ = write!(w, "last_rx_hex   ");
+        for i in 0..n {
+            let _ = write!(w, "{:02x} ", LAST_RX[i].load(Ordering::Relaxed) as u8);
+        }
+        let _ = writeln!(w);
+    }
     let _ = writeln!(w, "GSNPSID       {:#010x}", rd(USB_BASE + 0x40));
     let _ = writeln!(w, "PCGCCTL       {:#010x}", rd(USB_BASE + 0xE00));
     let _ = writeln!(w, "DCTL          {:#010x}", rd(USB_BASE + 0x804));

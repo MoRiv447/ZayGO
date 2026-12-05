@@ -784,3 +784,66 @@ Reading registers from a *frozen* CPU measures the freeze, not the firmware. Wor
 CPU looked frozen was that the panic handler used `bkpt()`, so a panic was indistinguishable from a
 hang and left the core halted. The handler now blinks the pin, prints over UART, and then `wfi`s —
 no `bkpt`, so a panic no longer impersonates a dead board.
+
+
+### Root cause: the wrong feature flag
+
+The hang was not in the firmware and not in the hardware. `synopsys-usb-otg` gates its **entire PHY
+selection block** behind `#[cfg(feature = "hs")]`:
+
+```rust
+#[cfg(feature = "hs")]
+match self.peripheral.phy_type() {
+    PhyType::InternalFullSpeed => {
+        modify_reg!(otg_global, regs.global(), GUSBCFG, PHYSEL: 1); // select internal FS PHY
+    }
+    ...
+```
+
+Built with `feature = "fs"`, that block does not exist, so `GUSBCFG.PHYSEL` is never set and the core
+stays on the ULPI interface — which this board does not have. The core soft reset then never
+completes, and the driver spins in `while CSRST == 1 {}` forever.
+
+The `fs` feature targets **FS-only cores** (the F4's `OTG_FS`), whose FIFO-size register is
+`DIEPTXF0`. `USB1_OTG_HS` on this chip is an **HS core running in FS mode**, so it needs the `hs`
+feature (and `GNPTXFSIZ` for the FIFO size). With `hs` + `HIGH_SPEED = false` +
+`PhyType::InternalFullSpeed`, `PHYSEL` is set correctly and everything downstream just works.
+
+### How it was localised
+
+Stage markers on PG7, each 2 ms long (the first attempt's back-to-back toggles were too short for a
+1 MS/s capture to see — the markers must outlive the instrument's resolution):
+
+| mark | meaning | observed |
+|---|---|---|
+| A | entered `init()` | pulsed |
+| B | `UsbBus::new` returned | pulsed |
+| C | `SerialPort::new` returned | pulsed |
+| D | descriptor build returned | **never** |
+
+So it hung inside `build()` → `alloc()` → `bus.enable()`. Reading `GRSTCTL` while it was stuck gave
+`0x80008001`: **`CSRST = 1`** — a core soft reset that never finished. Cross-referencing the driver
+source showed the only unbounded wait on that bit, and above it the `#[cfg(feature = "hs")]` PHY
+block, plus a `GUSBCFG` reading of `0x40001410` with **bit 6 (PHYSEL) clear**.
+
+### Verified end to end
+
+```
+usbup                          -> ok, CDC started
+/stat/usb                      -> enumerated  true
+Windows                        -> "USB 串行设备 (COM32)"  err=0
+host writes "hello-from-host"  -> rx_bytes 15
+                               -> last_rx_hex 68 65 6c 6c 6f 2d 66 72 6f 6d 2d 68 6f 73 74
+```
+
+The bytes match exactly, so this is the data path, not just enumeration.
+
+### Two lessons worth keeping
+
+**One feature flag can erase a whole block of initialisation.** `fs` and `hs` do not merely tune
+parameters — they include or exclude code. A wrong feature produces not a compile error but a
+silently missing step, whose symptom (a reset that never completes) is far from its cause.
+
+**Stage markers must outlive the instrument.** The first localisation used back-to-back `set(true)`
+/ `set(false)` with a low period of a few clock cycles; a 1 MS/s capture cannot see that, so the
+single rising edge was read as "hung at stage B" when stages B and C had actually passed.
