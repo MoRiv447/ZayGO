@@ -800,3 +800,37 @@ Windows                        -> "USB 串行设备 (COM32)"  err=0
 **阶段标记必须长过仪器。** 第一次定位用的是背靠背的 `set(true)`/`set(false)`，
 低电平只有几个时钟周期，1MS/s 根本看不见；于是那唯一一个上升沿被我读成"卡在 B"，
 而实际上 B、C 都已经过去了。
+
+
+### 管理面现在跑在 USB 上
+
+`Console` 增加了 `Usb`，CLI 完整地跑在 CDC 通道上：
+
+```
+COM16 (UART):  console usb                    -> ok, console -> usb
+COM32 (CDC):   cat /stat/sched                -> cpu_hz 64000000, overruns 0, tick_missed 0
+COM32 (CDC):   cat /ctl/sched/admit           -> budget 400, cost 80, accepted 0, refused 0
+COM32 (CDC):   console uart                   -> ok, console -> uart
+COM16 (UART):  cat /stat/usb                  -> enumerated true, rx_bytes 50
+```
+
+`rx_bytes = 50` 正好是在 USB 上敲的三条命令的字节数，说明这是**真实数据在真实通路上跑**，
+不是一次性的握手。
+
+### 三个不是白来的设计决定
+
+**控制台在运行时可切换，不是编译期常量。** 原来它是 `const`，现在改成原子量。原因是**时序**：
+USB CDC 要等主机枚举完成才能用，而开机横幅需要马上有地方输出。编译期二选一，要么丢横幅
+（选 `Usb`），要么永远用不上 USB（选 `Uart`）。所以 UART 始终作为引入通道初始化，
+枚举完成后再用 `console usb` 切过去。
+
+**`poll()` 和 CLI 之间加了环形缓冲。** 两者要的是同一批字节：`poll()` 必须把 usbd-serial
+的内部缓冲排空，否则主机发来的数据会一直躺在库里；而 CLI 又要把这些字节当按键取走。
+在 `poll()` 里读掉丢弃，CLI 就永远收不到；留在库里不取，库就会堆满。
+256 字节的环解决了这个矛盾：`poll()` 只灌、CLI 只取，
+并用 `rx_dropped` 把"消费者跟不上"这件事显式暴露出来，而不是静默丢失。
+
+**切换应答写到**旧**控制台。** 否则在串口上敲 `console usb` 会毫无反应 ——
+应答被打印到你没在看的那个通道去了。这种细节读起来就像"命令卡死了"。
+
+USB 现在也会开机自启（`USB_AUTOSTART`），插上线就能用。

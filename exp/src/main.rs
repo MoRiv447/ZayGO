@@ -42,6 +42,12 @@ const MODE: load::Mode = load::Mode::Cli;
 /// 实验 04 用 `true`。
 ///
 /// 做成常量而不是运行时开关，理由同缓存：频率必须在任何计时开始之前就定下来。
+/// 开机是否自动启动 USB CDC。
+///
+/// 起它约需 20ms（库内部有几次延时等待），换来的是插上线就能枚举。
+/// 若哪天不想让 USB 参与启动，把它设为 false。
+const USB_AUTOSTART: bool = true;
+
 const USE_PLL: bool = false;
 
 /// 诊断阶段。先用 `Lock` 确认 PLL 参数本身没问题，再改 `Full`。
@@ -171,8 +177,15 @@ fn main() -> ! {
     // fCK 传 APB2 时钟：当前 HSI 64MHz、D2PPRE2 分频为 /1（见 clock.rs），
     // 所以 APB2 = 64MHz。若将来改了时钟或分频，这里必须同步改 ——
     // 传错不会报错，只会看到乱码。
-    if cli::CONSOLE == cli::Console::Uart {
-        uart::init(time::cpu_hz(), 115_200);
+    // UART 现在是**始终**初始化的：它是引入通道（bootstrap）。
+    // USB CDC 只有在主机枚举完成后才能用，而开机横幅必须立刻有地方输出，
+    // 所以不能"二选一"，只能"UART 先通、USB 后加"。
+    uart::init(time::cpu_hz(), 115_200);
+
+    // USB CDC。默认开机就起 —— 它和 UART 是两个并行的控制台，
+    // 用 `console usb` / `console uart` 切换。
+    if USB_AUTOSTART {
+        usb_cdc::init();
     }
 
 

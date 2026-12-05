@@ -847,3 +847,39 @@ silently missing step, whose symptom (a reset that never completes) is far from 
 **Stage markers must outlive the instrument.** The first localisation used back-to-back `set(true)`
 / `set(false)` with a low period of a few clock cycles; a 1 MS/s capture cannot see that, so the
 single rising edge was read as "hung at stage B" when stages B and C had actually passed.
+
+
+### The management plane now runs over USB
+
+`Console` gained a `Usb` variant, and the CLI runs entirely over the CDC channel:
+
+```
+COM16 (UART):  console usb                    -> ok, console -> usb
+COM32 (CDC):   cat /stat/sched                -> cpu_hz 64000000, overruns 0, tick_missed 0
+COM32 (CDC):   cat /ctl/sched/admit           -> budget 400, cost 80, accepted 0, refused 0
+COM32 (CDC):   console uart                   -> ok, console -> uart
+COM16 (UART):  cat /stat/usb                  -> enumerated true, rx_bytes 50
+```
+
+`rx_bytes = 50` is exactly the byte count of the three commands typed over USB, so this is the real
+data path carrying real traffic, not a one-off handshake.
+
+### Three design decisions that were not free
+
+**The console is switched at runtime, not at compile time.** It was a `const`; it is now an atomic.
+The reason is ordering: USB CDC is only usable after the host finishes enumerating, which is long
+after the boot banner needs somewhere to go. A compile-time choice would either lose the banner
+(if `Usb`) or never allow USB (if `Uart`). So UART is always initialised as the bootstrap channel
+and `console usb` switches once enumeration is done.
+
+**A ring buffer sits between `poll()` and the CLI.** Both want the same bytes: `poll()` has to drain
+`usbd-serial`'s internal buffer or the host's data sits there forever, and the CLI needs to consume
+those bytes as keystrokes. Draining in `poll()` and discarding them would starve the CLI; leaving
+them in the library would fill it up. A 256-byte ring resolves it: `poll()` only pushes, the CLI
+only pops, and `rx_dropped` counts overflow so a slow consumer is visible rather than silent.
+
+**The switch acknowledgement goes to the *old* console.** Otherwise typing `console usb` on the
+serial port produces no visible response at all — it would be printed to the channel you are not
+looking at. This is the kind of thing that reads as "the command hung".
+
+USB also starts automatically now (`USB_AUTOSTART`), so plugging the cable in is enough.

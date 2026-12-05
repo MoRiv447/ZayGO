@@ -118,6 +118,31 @@ pub fn execute(line: &str, out: &mut dyn Write) {
                 },
             }
         }
+        "console" => {
+            // 切换控制台。注意：应答要**先写到旧控制台**再切，
+            // 否则在串口上敲 console usb 会看不到任何回应（回应跑到 USB 去了）。
+            let arg = rest.trim();
+            let target = match arg {
+                "rtt" => Some(Console::Rtt),
+                "uart" => Some(Console::Uart),
+                "usb" => Some(Console::Usb),
+                _ => None,
+            };
+            match target {
+                Some(t) => {
+                    let name = match t {
+                        Console::Rtt => "rtt",
+                        Console::Uart => "uart",
+                        Console::Usb => "usb",
+                    };
+                    let _ = writeln!(out, "ok, console -> {}", name);
+                    set_console(t);
+                }
+                None => {
+                    let _ = writeln!(out, "err: 用法 console <rtt|uart|usb>");
+                }
+            }
+        }
         "usbup" => {
             // 手动起 USB。现在走 synopsys-usb-otg + usbd-serial（CDC 类），
             // 描述符与 EP0 状态机由库负责，不再手写。
@@ -166,7 +191,8 @@ fn help(out: &mut dyn Write) {
     let _ = writeln!(out, "  cat <path>             读一个设备");
     let _ = writeln!(out, "  echo <text> > <path>   向设备提交内容");
     let _ = writeln!(out, "  help                   这段说明");
-    let _ = writeln!(out, "  usbup                  启动 USB 设备端（Stage 1）");
+    let _ = writeln!(out, "  usbup                  启动 USB 设备端（CDC）");
+    let _ = writeln!(out, "  console <rtt|uart|usb>  切换控制台");
     let _ = writeln!(out, "");
     let _ = writeln!(out, "所有写入都是「提交请求」，由实时面执行后确认；读取永不阻塞。");
 }
@@ -203,13 +229,33 @@ fn split_first(s: &str) -> (&str, &str) {
 pub enum Console {
     Rtt,
     Uart,
+    Usb,
 }
 
-/// 当前控制台。
+/// 当前控制台。**运行时可切换**，所以用原子量而不是常量。
 ///
-/// 改为 `Uart` 后跑在 USART1（PA9/PA10），经 DAPLink 内置的 USB-TTL
-/// 出现在 COM16（`VID_0D28&PID_0204`，与探针同一 VID/PID）。
-pub const CONSOLE: Console = Console::Uart;
+/// 为什么不能是常量：USB CDC 要等主机枚举完才能用，而启动时还没枚举；
+/// 若一开始就选 `Usb`，开机横幅会全部丢失。所以默认走 UART，
+/// 由 `console usb` 命令在枚举完成后切过去。
+static CONSOLE_NOW: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(1); // 1 = Uart
+
+pub fn console() -> Console {
+    match CONSOLE_NOW.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => Console::Rtt,
+        2 => Console::Usb,
+        _ => Console::Uart,
+    }
+}
+
+pub fn set_console(c: Console) {
+    let v = match c {
+        Console::Rtt => 0u8,
+        Console::Uart => 1,
+        Console::Usb => 2,
+    };
+    CONSOLE_NOW.store(v, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// 是否回放内置脚本。串口模式下关掉，以便真正测试交互输入。
 const RUN_SCRIPT: bool = false;
@@ -234,10 +280,40 @@ impl Write for UartWriter {
     }
 }
 
+struct UsbWriter;
+impl Write for UsbWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        // 终端需要 CRLF：USB CDC 是裸字节流，不像 UART 有终端驱动帮忙。
+        // 不展开的话，输出会逐行右移、不回车。
+        let mut buf = [0u8; 128];
+        let mut n = 0usize;
+        for b in s.bytes() {
+            if b == b'\n' {
+                if n < buf.len() {
+                    buf[n] = b'\r';
+                    n += 1;
+                }
+            }
+            if n < buf.len() {
+                buf[n] = b;
+                n += 1;
+            }
+            if n == buf.len() {
+                crate::usb_cdc::write_str(&buf[..n]);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            crate::usb_cdc::write_str(&buf[..n]);
+        }
+        Ok(())
+    }
+}
+
 /// 按当前配置输出。所有 CLI 输出都必须走这里，不能直接 `rprintln!`，
 /// 否则切到 Uart 之后仍会往 RTT 写。
 pub fn out<F: FnOnce(&mut dyn Write)>(f: F) {
-    match CONSOLE {
+    match console() {
         Console::Rtt => {
             let mut w = RttWriter;
             f(&mut w);
@@ -246,16 +322,22 @@ pub fn out<F: FnOnce(&mut dyn Write)>(f: F) {
             let mut w = UartWriter;
             f(&mut w);
         }
+        Console::Usb => {
+            let mut w = UsbWriter;
+            f(&mut w);
+        }
     }
 }
 
 /// 从输入源取一个字节。
 fn read_byte() -> Option<u8> {
-    match CONSOLE {
+    match console() {
         // RTT 下行通道没有配置，所以 Rtt 模式下没有交互输入 ——
         // 交互验证改由脚本回放完成（见 [`demo_step`]）。
         Console::Rtt => None,
         Console::Uart => crate::uart::try_read(),
+        // USB 的字节由 LOAD 任务在 poll 里灌进环形缓冲，这里只负责取
+        Console::Usb => crate::usb_cdc::read_byte(),
     }
 }
 

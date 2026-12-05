@@ -61,6 +61,82 @@ fn mark() {
     cortex_m::asm::delay(128_000);
 }
 
+// ---------------------------------------------------------------------------
+// 接收环形缓冲
+// ---------------------------------------------------------------------------
+//
+// 为什么需要它：`poll()` 要把 usbd-serial 的内部缓冲排空，而 CLI 又要逐字节取。
+// 如果 `poll()` 直接把数据读走丢掉，CLI 就永远收不到；如果让 CLI 自己去 read，
+// 那么在 CLI 不看的时候数据会堆在库里堆满。中间加一层缓冲两边都干净：
+// `poll()` 只负责灌，CLI 只负责取。
+//
+// 只有 LOAD 任务会碰这几个 static，所以不加锁。
+
+const RB_LEN: usize = 256;
+
+static mut RB: [u8; RB_LEN] = [0; RB_LEN];
+static mut RB_HEAD: usize = 0;
+static mut RB_TAIL: usize = 0;
+
+/// 因为缓冲满而丢掉的字节数。非零说明 CLI 跟不上输入速率。
+pub static RX_DROPPED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+/// 缓冲里当前可读字节数。
+pub static RX_PENDING: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+fn rb_push(bytes: &[u8]) {
+    unsafe {
+        for &b in bytes {
+            let next = (RB_HEAD + 1) % RB_LEN;
+            if next == RB_TAIL {
+                RX_DROPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            RB[RB_HEAD] = b;
+            RB_HEAD = next;
+        }
+        let pend = if RB_HEAD >= RB_TAIL {
+            RB_HEAD - RB_TAIL
+        } else {
+            RB_LEN - RB_TAIL + RB_HEAD
+        };
+        RX_PENDING.store(pend as u32, Ordering::Relaxed);
+    }
+}
+
+/// 取一个字节（不阻塞）。CLI 走这里。
+pub fn read_byte() -> Option<u8> {
+    unsafe {
+        if RB_HEAD == RB_TAIL {
+            return None;
+        }
+        let b = RB[RB_TAIL];
+        RB_TAIL = (RB_TAIL + 1) % RB_LEN;
+        let pend = if RB_HEAD >= RB_TAIL {
+            RB_HEAD - RB_TAIL
+        } else {
+            RB_LEN - RB_TAIL + RB_HEAD
+        };
+        RX_PENDING.store(pend as u32, Ordering::Relaxed);
+        Some(b)
+    }
+}
+
+/// 写出去。返回实际写入字节数；0 表示主机还没把端口打开。
+pub fn write_str(mut data: &[u8]) -> usize {
+    let mut total = 0;
+    while !data.is_empty() {
+        let n = write(data);
+        if n == 0 {
+            break;
+        }
+        total += n;
+        data = &data[n.min(data.len())..];
+    }
+    total
+}
+
 /// 这个板子的 OTG 实例（PA11/PA12 接的就是它）。
 pub struct UsbPeriph;
 
@@ -200,11 +276,10 @@ pub fn poll() {
                 Ordering::Relaxed,
             );
         }
-        // 把 usbd-serial 的内部缓冲区排空。
+        // 把 usbd-serial 的内部缓冲排空，灌进环形缓冲。
         //
         // 不排空的话，主机发来的字节会一直躺在库里：rx_bytes 永远是 0，
         // 现象是「看起来没收到」，实际只是没人去取。
-        // 这一步也是后面把 Console 接到 USB 的前提。
         let mut buf = [0u8; 64];
         loop {
             match serial.read(&mut buf) {
@@ -214,6 +289,7 @@ pub fn poll() {
                     for i in 0..n.min(16) {
                         LAST_RX[i].store(buf[i] as u32, Ordering::Relaxed);
                     }
+                    rb_push(&buf[..n]);
                 }
                 _ => break,
             }
@@ -274,6 +350,8 @@ pub fn report(w: &mut dyn core::fmt::Write) {
         "tx_bytes      {}",
         TX_BYTES.load(Ordering::Relaxed)
     );
+    let _ = writeln!(w, "rx_pending    {}", RX_PENDING.load(Ordering::Relaxed));
+    let _ = writeln!(w, "rx_dropped    {}", RX_DROPPED.load(Ordering::Relaxed));
     let _ = writeln!(w, "last_rx_len   {}", LAST_RX_LEN.load(Ordering::Relaxed));
     let n = LAST_RX_LEN.load(Ordering::Relaxed).min(16) as usize;
     {
