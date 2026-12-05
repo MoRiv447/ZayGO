@@ -1019,3 +1019,61 @@ investigation, and it is worth stating plainly rather than inventing a sixth the
 pulses per `cli::poll` invocation. That answers, without inference, whether the input path is entered
 at all. If it is entered and `ORE` still persists, then the read is not hitting the register the ISR
 dump shows, and the register map assumption (`USART1 = 0x40011000`) becomes the suspect.
+
+
+### Root cause: `ORE` cannot be cleared by reading `RDR` on this part
+
+The console wedge is fixed. The cause was a single wrong assumption about how the overrun flag is
+cleared.
+
+Counters in RAM settled it, after waveforms and register snapshots had failed to. Reading the ELF
+symbol table gives the addresses of the atomics directly, and `probe-rs read` then reports exact
+numbers:
+
+| counter | after 200-command flood | 2 s later | meaning |
+|---|---|---|---|
+| `RD_SOMES` | **18** | **18** | bytes actually consumed — frozen |
+| `RX_OVERRUNS` | 17.4 M | 24.2 M | **+3.4 M per second** |
+| `RD_CALLS` | 594 k | 594.5 k | collapsed from ~49 k/s to ~170/s |
+
+`RX_OVERRUNS` climbing by 3.4 million per second is the flush loop itself: 20,000 iterations per
+call, ~170 calls per second. So the code cleared `ORE` roughly **24 million times and never once saw
+`RXNE`** — after the first 18 bytes, not a single further byte was received.
+
+That is conclusive: on this USART, reading `ISR` then `RDR` **does not clear `ORE`**. The H7 has a
+dedicated clear bit for it — `USART_ICR.ORECF` (bit 3, `ICR` at 0x20) — and that is what has to be
+written:
+
+```rust
+wr(USART1 + ICR, ISR_ORE);   // 清除溢出
+```
+
+With that, plus removing the spin-wait (which only slowed the LOAD task while achieving nothing), the
+console survives sustained flooding:
+
+| test | before the fix | after |
+|---|---|---|
+| 200 commands (3000 B) | 129 chars, then silent forever | **2701 chars, console alive afterwards** |
+| 500 commands (7500 B) | — | **1664 chars, console alive afterwards** |
+| `uart_overruns` after | n/a (wedged) | 52, then 80 — overruns counted, channel intact |
+| `tick_missed` / `overruns` (scheduler) | 0 / 0 | **0 / 0** |
+
+### What the comparison now says, with numbers
+
+| | USB CDC | UART 115200 |
+|---|---|---|
+| flow control | yes — the device NAKs the host | **none** |
+| 32 KB pushed | `rx_bytes` 32030, `rx_dropped` **0** | ~80 overruns, most bytes lost |
+| after the flood | works | works (was: permanently dead) |
+| real-time plane | `tick_missed` 0 | `tick_missed` 0 |
+
+This is the P2 argument in its final form: an untrusted channel **either** has flow control and loses
+nothing **or** it does not and loses data — but in neither case may it take down the control path or
+disturb the real-time plane. Before this fix, the second clause was false.
+
+### The technique that actually worked
+
+Waveforms told me which code ran; register snapshots told me the peripheral state; neither could tell
+me **how many times a function returned what**. A counter in RAM is read directly from the ELF symbol
+table and answers that exactly. When a bug narrows to "this function must be returning None" —
+stop instrumenting the outside and count the inside.

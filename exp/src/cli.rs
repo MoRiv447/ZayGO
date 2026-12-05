@@ -362,15 +362,32 @@ pub fn out<F: FnOnce(&mut dyn Write)>(f: F) {
 }
 
 /// 从输入源取一个字节。
+/// `read_byte` 被调用的次数。
+///
+/// 用于回答一个只靠波形判定不了的问题：洪水期间输入路径**到底有没有被进入**。
+/// 波形只能告诉我"有没有脉冲"，而这里给的是确切的次数 —— 二者对不上时，
+/// 说明问题在代码路径上，而不是在硬件状态上。
+pub static RD_CALLS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+/// `read_byte` 成功取到字节的次数。
+pub static RD_SOMES: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 fn read_byte() -> Option<u8> {
-    match console() {
+    use core::sync::atomic::Ordering::Relaxed;
+    RD_CALLS.fetch_add(1, Relaxed);
+    let r = match console() {
         // RTT 下行通道没有配置，所以 Rtt 模式下没有交互输入 ——
         // 交互验证改由脚本回放完成（见 [`demo_step`]）。
         Console::Rtt => None,
         Console::Uart => crate::uart::try_read(),
         // USB 的字节由 LOAD 任务在 poll 里灌进环形缓冲，这里只负责取
         Console::Usb => crate::usb_cdc::read_byte(),
+    };
+    if r.is_some() {
+        RD_SOMES.fetch_add(1, Relaxed);
     }
+    r
 }
 
 static mut RUNNER: Option<Runner> = None;

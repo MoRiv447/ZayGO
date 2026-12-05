@@ -218,6 +218,9 @@ fn read_console(w: &mut dyn Write) -> Result<(), ()> {
     };
     let _ = writeln!(w, "console       {}", name);
     let _ = writeln!(w, "uart_overruns {}", crate::uart::RX_OVERRUNS.load(Relaxed));
+    let _ = writeln!(w, "rd_calls      {}", crate::cli::RD_CALLS.load(Relaxed));
+    let _ = writeln!(w, "rd_somes      {}", crate::cli::RD_SOMES.load(Relaxed));
+    let _ = writeln!(w, "try_calls     {}", crate::uart::TRY_CALLS.load(Relaxed));
     let _ = writeln!(w, "usb_rx_bytes  {}", crate::usb_cdc::RX_BYTES.load(Relaxed));
     let _ = writeln!(w, "usb_rx_drop   {}", crate::usb_cdc::RX_DROPPED.load(Relaxed));
     Ok(())

@@ -22,6 +22,7 @@ const RCC_APB2ENR: usize = 0x5802_44F0;
 const CR1: usize = 0x00;
 const BRR: usize = 0x0C;
 const ISR: usize = 0x1C;
+const ICR: usize = 0x20;   // 中断标志清除寄存器
 const RDR: usize = 0x24;
 const TDR: usize = 0x28;
 
@@ -96,69 +97,36 @@ pub static UART_READY: core::sync::atomic::AtomicBool =
 
 /// 不阻塞地取一个字节。
 /// UART 接收溢出次数。非零说明输入到达速度超过了 CLI 的消费速度。
+/// `try_read` 被调用的次数（与 cli::RD_CALLS 对照，判断是否真到了这里）。
+pub static TRY_CALLS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 pub static RX_OVERRUNS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
 pub fn try_read() -> Option<u8> {
+    TRY_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let isr = rd(USART1 + ISR);
 
-    // 必须先处理 ORE。
-    //
-    // STM32 的 USART 一旦溢出（ORE），**新数据不再置 RXNE**，直到溢出被清掉。
-    // 只看 RXNE 的读法于是会把输入通道永久堵死：
-    // 现象是"控制台回到第一条命令的输出之后就再无任何反应"，而 CPU 仍在跑、
-    // 也没有 fault、TXE 也正常 —— 完全指不到这里。
-    //
-    // 清 ORE 的办法是读一次 RDR（读 ISR 已在上面做过）。
-    // 被覆盖的那个字节本来就丢了，所以直接丢弃并计数。
-    // 注意这里**必须重试一次**，不能清完就 `return None`。
-    //
-    // 在持续溢出时（主机连发命令），每一轮进来都先撞上 ORE。若清完就返回"没有数据"，
-    // 那么 CLI 永远拿不到任何字节 —— 通道看起来就是死的，而 ORE 却确实被清了。
-    // 实测正是如此：改了 ORE 处理之后，控制台只在第一条命令后就没反应，
-    // `ISR` 里 ORE 反复被清、RXNE 却始终读不到。
-    //
-    // 正确顺序：清 ORE（读 ISR 已在上面做过，再读 RDR）→ 重新读 ISR → 若 RXNE 已置则取字节。
     if isr & ISR_ORE != 0 {
-        // 清溢出：读 ISR（上面已读）再读 RDR。
-        let _ = rd(USART1 + RDR);
+        // **ORE 只能靠写 ICR.ORECF 清掉。**
+        //
+        // 这一条是拿计数器钉死的，不是推测：之前按常见写法"读 ISR 再读 RDR"来清，
+        // 结果 RX_OVERRUNS 每秒涨 340 万次（20,000 次冲刷循环 x 每秒 170 次调用），
+        // 而 RD_SOMES 永远停在 18 —— 也就是清了约 2400 万次，ORE 一直是 1，
+        // 一个字节都再没取到。
+        //
+        // 结论：在这颗芯片上读 RDR 并不能清 ORE，必须走 ICR 的专用清除位。
+        // 清掉之后 RXNE 才有可能重新置起来，接收才恢复。
+        wr(USART1 + ICR, ISR_ORE);
         RX_OVERRUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
-        // **清完之后必须等一小会儿再判断有没有新字节。**
-        //
-        // 这里是整条饿死链的最后一环，也是最不直观的一环：
-        // ORE 置位时 RXNE 是清的（那个字节已经丢了），所以"清完立刻查 RXNE"
-        // 必然读到 0 —— 于是每次调用都返回 None。
-        // 而 CLI 的输入循环是 `while let Some(b) = read_byte()`，**遇到第一个 None 就退出**，
-        // 结果每轮只清一次溢出、一个字节都不消费。
-        // 洪水期间 ORE 始终被新数据重新置起，于是通道永久饿死：
-        // 消费约 900 B/s，而数据以 11.5 KB/s 到达。
-        //
-        // 正确做法：清掉溢出后等下一个字节真的到达（115200 下一个字节约 87 us），
-        // 再决定返回。等待有界，仍然是非阻塞语义。
-        // **在循环里反复清 ORE**，而不是清一次就死等 RXNE。
-        //
-        // 这是最后一环，也是最容易想错的一环：清掉 ORE 之后，只要新字节还在到达，
-        // ORE 会被**再次**置位，而 ORE 一置位 RXNE 就被压住。
-        // 于是"清一次 → 等 RXNE"永远等不到，每次调用都空手返回 None，
-        // CLI 就在等输入 —— 表现为通道完全死掉，而字节其实全被丢掉了。
-        //
-        // 正确做法是把它当成一次"冲刷"：循环里每发现 ORE 就再清一次，
-        // 直到真的拿到一个字节为止。丢弃的是已经溢出丢掉的那些，拿到的才是有效数据。
-        let mut spins = 0u32;
-        loop {
-            let isr2 = rd(USART1 + ISR);
-            if isr2 & ISR_ORE != 0 {
-                let _ = rd(USART1 + RDR);
-                RX_OVERRUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            } else if isr2 & ISR_RXNE != 0 {
-                return Some(rd(USART1 + RDR) as u8);
-            }
-            spins += 1;
-            if spins > 20_000 {
-                return None;
-            }
+        // 清完立刻看有没有新字节；没有就交给下一轮（不做空转等待 ——
+        // 空转只会把 LOAD 任务拖慢，而字节该来总会来）。
+        let isr2 = rd(USART1 + ISR);
+        if isr2 & ISR_RXNE != 0 {
+            return Some(rd(USART1 + RDR) as u8);
         }
+        return None;
     }
 
     if isr & ISR_RXNE != 0 {
