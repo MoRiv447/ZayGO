@@ -698,6 +698,56 @@ came out of it that are worth keeping: the `BlockIfFull` confounder above, and a
 that answers "does this routine execute at all?" without any side effects — call it with
 `SW = 0` / expected `SWS = 0`, which is a no-op on a chip already running from HSI.
 
+### Instrument-verified: the core stops at the switch
+
+The question that stayed open — "does execution survive the SYSCLK switch?" — was finally answered
+with a logic analyser rather than the debug link.
+
+**Method.** A pin flag around the switch, on PG7 (CH1):
+
+```rust
+pin::set(true);
+let switched = switch_and_wait();
+pin::set(false);          // 成功与超时都要拉低，否则超时与"死掉"无法区分
+```
+
+A falling edge therefore proves execution resumed; everything else is inference.
+
+**Control first.** An instrument that has never been shown to work cannot support a negative
+result, so the same code was run at 200 MHz, where the switch is known to succeed:
+
+| | 200 MHz (control) | 550 MHz |
+|---|---|---|
+| pin raised at | 3.373099 s | 3.923675 s |
+| pin lowered at | 3.375924 s (**2.8 ms later**) | **never** |
+| no-edge time after the rise | — | **11.3 s** |
+| PA9 (CH2) edges afterwards | 262 (banner went out) | **0** |
+| HardFault handler blink | n/a | **absent** |
+
+At 200 MHz the flag rises, falls 2.8 ms later, and the firmware goes on to initialise UART — the
+banner appears on PA9. At 550 MHz the flag rises and **never falls**, UART is never initialised,
+and **even the HardFault handler never runs** (it now blinks the pin *before* printing, precisely so
+it can be seen without RTT).
+
+The `switch_and_wait` timeout is 2 M polls ≈ 0.3 s at 64 MHz and 11.3 s were observed, so this is
+not a timeout. There are no prints inside the switch, so it is not the `BlockIfFull` confounder
+either.
+
+**Conclusion**: at 550 MHz the core cannot fetch or execute after the SYSCLK switch — not even
+enough to enter the fault handler. At 200 MHz the identical sequence completes in 2.8 ms.
+
+### A calibration mistake worth keeping
+
+Three attempts in a row reported "the pin never moves", and the wiring was blamed. It was not the
+wiring: each serial-command invocation takes 1–2 s just to start, so every command landed *after*
+the 1–3 s capture window had closed. The analyser was recording a correct, boring flat line.
+
+The fix was to widen the window to 15 s and send six commands at 900 ms intervals; the capture then
+showed seven edges at 906/901/903/917/902 ms — exactly the commands.
+
+**Confirm the instrument can see an event before believing it saw nothing.** That mistake cost more
+time than the actual defect.
+
 ### A mistake worth recording
 
 While reading the progress markers back, a hard-coded address (`0x24003488`) was used even though

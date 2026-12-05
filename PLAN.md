@@ -292,7 +292,7 @@ repository.
 | Only one board | Interrupt and multi-core testing are limited | All experiments are single-core friendly | known |
 | STM32H7 D-Cache vs DMA coherency | Screen corruption, random crashes | Mark the framebuffer Non-Cacheable; put DMA buffers in AXI SRAM, never DTCM | recorded in the hardware notes |
 | WFI conflicts with the debug port | Cannot debug a sleeping system | Root cause of the failed `DBG_SLEEP` workaround still unknown | **unresolved** |
-| Above 200 MHz the firmware's SYSCLK switch fails | 550 MHz unmeasurable | **RCC proven capable** (`SWS=PLL1` at 550 MHz from the host with the core halted). A serious confounder was then found: `rprintln!` uses `BlockIfFull`, and once the D3 prescaler change kills the debug link the next print **blocks forever** — indistinguishable from a switch hang. Clock-init printing is now disabled; the RAM-execution path still faults (second defect in the hand-written routine), so the question stays open | **blocked**, diagnosis de-confounded |
+| Above 200 MHz the SYSCLK switch stops the core | 550 MHz unusable | **Instrument-verified with a logic analyser**: at 200 MHz the switch returns in 2.8 ms and execution continues (UART banner on PA9); at 550 MHz the pin flag rises and never falls for 11.3 s, UART is never initialised, and even the HardFault handler never runs. Not a timeout, not print-blocking. The RCC itself can switch at 550 (proven from the host with the core halted) | **closed as a negative result**; use 200 MHz |
 
 ---
 
