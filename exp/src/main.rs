@@ -43,7 +43,7 @@ const USE_PLL: bool = false;
 
 /// 诊断阶段。先用 `Lock` 确认 PLL 参数本身没问题，再改 `Full`。
 /// 是否在每个控制周期翻转 PG7（外部时序观测）。
-pub const PIN_TRACE_RT: bool = true;
+pub const PIN_TRACE_RT: bool = false;
 
 /// 是否在时钟切换前后拉高/拉低 PG7（存活指示）。
 ///
@@ -51,13 +51,16 @@ pub const PIN_TRACE_RT: bool = true;
 /// 引脚边沿不依赖 RTT、也不依赖调试口，是唯一无歧义的信号。
 pub const PIN_TRACE_CLOCK: bool = false;
 
+/// 是否在启动时回放 `.uninit` 里的历史结果。
+const REPLAY_STORED: bool = true;
+
 const PLL_STAGE: clock::Stage = clock::Stage::Full;
 
 /// 目标频率。
 ///
 /// 先用 `M200` 把"切换机制本身是否正确"这一层验证掉，再上 `M550`。
 /// 直接冲 550 会把板子搞死，而且分不清是代码写错还是 550 特有约束。
-const PLL_TARGET: clock::Target = clock::Target::M550;
+const PLL_TARGET: clock::Target = clock::Target::M200;
 
 /// L1 缓存配置。实验 01/02 用 `Off`，实验 03 用 `I` 与 `ID` 做两档对照。
 ///
@@ -107,9 +110,18 @@ fn main() -> ! {
     rprintln!("# 模式 {:?}", MODE as u8);
     rprintln!("# uninit block at {:#010x}", measure::block_addr());
 
+    // 外部观测点必须在**配时钟之前**初始化。
+    // 早先放在 time::init() 之后，结果时钟切换时 PG7 还是复用/输入模式：
+    // ODR 写了但引脚不动，5 秒采集里一个边沿都没有 —— 白测一轮。
+    pin::init();
+    pin::set(false);
+
     // 上一次运行若因高时钟无法用 RTT，它会把结果锁进 .uninit 并触发系统复位。
     // 现在芯片回到 HSI，调试口可用，把那份数据打出来就完事了。
-    if measure::has_results() {
+    // 时钟测试时必须关掉这条路径：
+    // 复位后若 .uninit 里残留上一轮结果，固件会去 dump_stored()，
+    // 那里的打印在无人读取 RTT 时会永久阻塞，于是根本到不了时钟切换。
+    if REPLAY_STORED && measure::has_results() {
         rprintln!("# 发现 .uninit 里存有上次结果，改为输出而不重新测量");
         measure::dump_stored();
     }
@@ -151,9 +163,6 @@ fn main() -> ! {
     }
 
     time::init();
-
-    // 外部观测点：PG7 配成输出（逻辑分析仪 CH1）
-    pin::init();
 
     // 串口控制台初始化。
     // fCK 传 APB2 时钟：当前 HSI 64MHz、D2PPRE2 分频为 /1（见 clock.rs），
@@ -207,6 +216,24 @@ unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
     let hfsr = (0xE000_ED2C as *const u32).read_volatile();
     let mmfar = (0xE000_ED34 as *const u32).read_volatile();
     let bfar = (0xE000_ED38 as *const u32).read_volatile();
+
+    // --- 先闪灯，再打印 ---
+    // 550MHz 下调试口会失联，任何 rprintln! 都会永久阻塞。
+    // 把引脚动作放在**最前面**，才能在不依赖 RTT 的前提下回答一个问题：
+    // 异常处理器到底有没有被进入（即 550MHz 下代码还能不能从 flash 取到）。
+    // 看到脉冲 = 处理器跑了；完全没有 = 核已经停住，或取指已不可能。
+    if crate::PIN_TRACE_CLOCK {
+        for _ in 0..10 {
+            crate::pin::set(true);
+            for _ in 0..100_000 {
+                cortex_m::asm::nop();
+            }
+            crate::pin::set(false);
+            for _ in 0..100_000 {
+                cortex_m::asm::nop();
+            }
+        }
+    }
 
     rprintln!("=== HARDFAULT ===");
     rprintln!("# pc   {:#010x}", ef.pc());

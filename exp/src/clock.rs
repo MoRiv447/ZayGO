@@ -340,15 +340,23 @@ pub fn init(target: Target, stage: Stage) -> Result<u32, &'static str> {
     // 但固件执行时 400/550 都会失败 —— 差别只在"CPU 是否在取指"。
     // 原计划把这几行搬进 RAM 执行，但本工具链下 `link_section` 没能把函数放进 `.data`
     // （.data 始终只有 4 字节），所以该尝试未生效，见文档。
+    // --- 悬挂指示（逻辑分析仪 CH1）---
+    // 拉高 -> 调用切换 -> 立刻拉低。
+    // 只要看到"高→低"的完整脉冲，就证明 **执行在切换之后恢复了**；
+    // 若拉高后再无变化，就是死在切换里。这条信号不依赖 RTT、也不依赖调试口，
+    // 是唯一无歧义的判据。
     if crate::PIN_TRACE_CLOCK {
         crate::pin::set(true);
     }
-    if !switch_and_wait() {
-        modify(RCC_CFGR, CFGR_SW_MASK, 0);
-        return Err("切换 SYSCLK 到 PLL1 超时");
-    }
+    let switched = switch_and_wait();
+    // 成功与超时都要先拉低 —— 否则超时路径会让 PG7 一直高，
+    // 与"死在切换里"混淆，那就白测了。
     if crate::PIN_TRACE_CLOCK {
         crate::pin::set(false);
+    }
+    if !switched {
+        modify(RCC_CFGR, CFGR_SW_MASK, 0);
+        return Err("切换 SYSCLK 到 PLL1 超时");
     }
     crate::measure::mark(3, 0xC0DE_0008);
     if CLK_VERBOSE {
