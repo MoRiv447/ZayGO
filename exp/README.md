@@ -740,3 +740,47 @@ That is the point at which reimplementation stops being cheaper than adoption. T
 
 Either way the hand-written `usb.rs` EP0 code should be replaced rather than repaired. It stays in
 the tree behind `EP0_EXPERIMENT` only as a record of what was tried.
+
+
+### Adopting a driver stack, and where it now stands
+
+Three rounds of register-level debugging found three real defects and fixed none of the symptom,
+so the hand-written OTG core was replaced with `synopsys-usb-otg` + `usb-device` + `usbd-serial` —
+the standard Rust stack for Synopsys OTG cores. Verified facts behind the constants:
+
+| Constant | Source |
+|---|---|
+| endpoint count **9** | RM0468: "Device bidirectional endpoints (including EP0) 9" |
+| FIFO **1024 words (4 KB)** | HAL writes `GRXFSIZ = 0x200` for the receive half alone |
+| core identity | `GSNPSID = 0x4f54330a` read from the chip ("OT" + 3.30a) |
+| clock/mode | the vendor `.ioc` uses `USB_OTG_HS`, `Device_Only_FS`, `HSI48` — identical to this firmware |
+
+**Current status: `usbup` hangs inside `UsbBus::new`, and that is now localised.**
+
+A pin marker at the top of `init()` stages the sequence; a 15 s capture showed the pin rise and
+**never fall**, so execution never leaves the first stage (the crate's constructor, which calls
+`enable()` → the clock/regulator setup). Not a fault, not a panic:
+
+| Check | Result |
+|---|---|
+| `CFSR` / `HFSR` | `0` / `0` — no fault occurred |
+| panic message over UART | none (the handler now blinks first, then prints — neither happened) |
+| `PWR_CR3` | `0x07000042` — `USB33RDY` set, so the regulator loop **completed** |
+| `RCC_CR` | `0x0000f025` — HSI48 ready, so that loop **completed** |
+
+So both bounded loops in `power_and_clock()` finished, and the hang is *after* them — inside the
+crate. Next: split `UsbBus::new` from the `enable()` call with two more marks, and inspect
+`ral-registers`' `Mutex` for a spin-based lock (a spinning lock loops forever without setting
+`CFSR`, which matches the evidence exactly).
+
+### A self-inflicted misreading, recorded
+
+An earlier note in this file claimed `GRSTCTL.CSRST` was stuck at 1, proving the core could not
+finish a soft reset. **That was wrong, and the error was mine**: I had halted the core with
+`DHCSR` before reading, and a halted core cannot complete a reset. A clean test — reset the chip
+with the CPU free-running, then set `CSRST` from the host — clears it in under 50 ms.
+
+Reading registers from a *frozen* CPU measures the freeze, not the firmware. Worse, the reason the
+CPU looked frozen was that the panic handler used `bkpt()`, so a panic was indistinguishable from a
+hang and left the core halted. The handler now blinks the pin, prints over UART, and then `wfi`s —
+no `bkpt`, so a panic no longer impersonates a dead board.

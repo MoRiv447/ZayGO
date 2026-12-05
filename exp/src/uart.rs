@@ -83,7 +83,15 @@ pub fn init(fck: u32, baud: u32) {
         // 4) 使能收发
         wr(USART1 + CR1, CR1_UE | CR1_TE | CR1_RE);
     }
+    UART_READY.store(true, core::sync::atomic::Ordering::Relaxed);
+    unsafe {
+    }
 }
+
+/// 是否已初始化。panic 处理器要据此决定敢不敢往串口写 ——
+/// 未初始化时 `write_byte` 会一直等 TXE，等于把 panic 变成死循环。
+pub static UART_READY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// 不阻塞地取一个字节。
 pub fn try_read() -> Option<u8> {

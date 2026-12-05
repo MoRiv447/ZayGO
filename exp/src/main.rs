@@ -17,6 +17,7 @@ mod pin;
 mod ctl;
 mod admit;
 mod usb;
+mod usb_cdc;
 mod uart;
 mod context;
 mod crit;
@@ -196,11 +197,30 @@ fn main() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    // 注：若在 rtt 初始化之前 panic，这里可能没有输出。
-    // 那种情况下表现是"板子无反应"，需靠调试器 halt 看 PC。
-    rprintln!("PANIC: {}", info);
+    // 顺序刻意如此：先做**不依赖任何传输**的动作，再尝试打印。
+    //
+    // 之前这里是 `rprintln!` 然后 `bkpt()` 死循环，结果有两个坑：
+    //   1. RTT 在无人读取时会 BlockIfFull 阻塞 —— panic 现场直接丢失
+    //   2. `bkpt` 把核 halt 住，CLI 表现为"死机"，而且我后来 halt 核去读寄存器时
+    //      读到的是被冻结的中间状态（曾被误判为"CSRST 卡住"）
+    // 现在改成：先闪 PG7（肉眼/逻辑分析仪都能看见），再用串口打印，最后 wfi 空转。
+    for _ in 0..6 {
+        pin::set(true);
+        for _ in 0..300_000 {
+            cortex_m::asm::nop();
+        }
+        pin::set(false);
+        for _ in 0..300_000 {
+            cortex_m::asm::nop();
+        }
+    }
+    if uart::UART_READY.load(core::sync::atomic::Ordering::Relaxed) {
+        use core::fmt::Write as _;
+        let mut w = uart::Writer;
+        let _ = write!(w, "\r\nPANIC: {}\r\n", info);
+    }
     loop {
-        cortex_m::asm::bkpt();
+        cortex_m::asm::wfi();
     }
 }
 

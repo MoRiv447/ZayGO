@@ -200,7 +200,7 @@ const RCC_AHB4ENR: usize = 0x5802_44E0;
 const ODR: usize = 0x14;
 
 fn read_usb(w: &mut dyn Write) -> Result<(), ()> {
-    crate::usb::report(w);
+    crate::usb_cdc::report(w);
     Ok(())
 }
 

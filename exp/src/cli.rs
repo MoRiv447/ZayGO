@@ -119,15 +119,10 @@ pub fn execute(line: &str, out: &mut dyn Write) {
             }
         }
         "usbup" => {
-            // 手动起 USB：先不上电就接总线，调试时想看寄存器可以先 cat /stat/usb
-            match crate::usb::enable_device() {
-                Ok(()) => {
-                    let _ = writeln!(out, "ok, USB 已上总线，EP0 就绪（枚举完成后再设包长）");
-                }
-                Err(e) => {
-                    let _ = writeln!(out, "err: {}", e);
-                }
-            }
+            // 手动起 USB。现在走 synopsys-usb-otg + usbd-serial（CDC 类），
+            // 描述符与 EP0 状态机由库负责，不再手写。
+            crate::usb_cdc::init();
+            let _ = writeln!(out, "ok, USB CDC 已启动（等主机枚举）");
         }
         "echo" => {
             // 形式必须是 `echo <text> > <path>`；`>` 只在后半段找
