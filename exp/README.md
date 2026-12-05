@@ -694,8 +694,8 @@ clock may not actually be reaching the core (global registers latch, endpoint re
 the core is stuck in a state it never leaves. Both need targeted checks — SOF cadence as a clock
 witness, and the `GCCFG.PWRDWN` semantics for this IP.
 
-The code is kept behind `usb::EP0_EXPERIMENT = false`; the shipped path stays at the verified
-Stage 1. It is preserved to be continued, not because it works.
+It was kept behind `usb::EP0_EXPERIMENT = false` while the replacement was evaluated, and removed
+once `usb_cdc` worked. It lives in the history, not in the tree.
 
 
 ### The comparison found a real gap — and it still was not the cause
@@ -738,8 +738,8 @@ That is the point at which reimplementation stops being cheaper than adoption. T
 | `stm32-usbd` + `usb-device` + `usbd-serial` (Rust, no_std, the equivalent of HAL_PCD) | three crates, same programming model as the rest of this firmware | low — this stack is what the Rust embedded ecosystem uses for STM32 USB |
 | Vendor ST C HAL (`USB_DevInit` + PCD) | C interop, build-system work | low for USB, but drags C into a Rust firmware |
 
-Either way the hand-written `usb.rs` EP0 code should be replaced rather than repaired. It stays in
-the tree behind `EP0_EXPERIMENT` only as a record of what was tried.
+Either way the hand-written `usb.rs` EP0 code should be replaced rather than repaired. It was kept behind `EP0_EXPERIMENT` as a record while the replacement was evaluated,
+and has since been deleted — the history retains it.
 
 
 ### Adopting a driver stack, and where it now stands
