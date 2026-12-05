@@ -257,6 +257,12 @@ pub fn set_console(c: Console) {
     CONSOLE_NOW.store(v, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// 每轮 LOAD 最多消费的输入字节数。
+///
+/// 太小会让长命令输入变慢，太大则会在持续输入时占住 LOAD 任务。
+/// 64 字节 ≈ 一条典型命令，也够一轮里把一行收完。
+const RD_BUDGET: u32 = 64;
+
 /// 是否回放内置脚本。串口模式下关掉，以便真正测试交互输入。
 const RUN_SCRIPT: bool = false;
 
@@ -392,8 +398,22 @@ pub fn poll() {
         // 1) 串口输入（Uart 模式下才有数据）
         //    no_std 没有分配器，所以把行拷进栈上的定长缓冲再执行，
         //    不能持有 cli.buf 的借用去跨 out() 调用。
+        // **每轮最多消费 RD_BUDGET 个字节。**
+        //
+        // 原来这里是 `while let Some(b) = read_byte()`，即"把当前可用的输入全部吃完"。
+        // 在没有持续输入时这没问题；但一旦输入端持续有水（比如主机连续灌命令），
+        // 这个循环就**永不退出**，把整个 LOAD 任务占死：
+        // 同一轮里后面的工作（USB 轮询、脚本回放）全部得不到执行，
+        // 而它自己还在不断地写串口 —— 每个字节都要自旋等 TXE。
+        //
+        // 这正是"不可信路径里做无界工作"的典型：低频时看不出问题，
+        // 一旦输入速率超过消费速率就变成饥饿。给它一个每轮的固定上限，
+        // 剩下的字节留在硬件/环形缓冲里，下一轮再取。
         let mut tmp = [0u8; LINE_MAX];
-        while let Some(b) = read_byte() {
+        let mut budget = RD_BUDGET;
+        while budget > 0 {
+            let Some(b) = read_byte() else { break };
+            budget -= 1;
             let mut tn = 0usize;
             out(|w| {
                 if let Some(s) = r.cli.feed(b, w) {

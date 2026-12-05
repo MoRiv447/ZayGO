@@ -65,6 +65,12 @@ pub static DEVICES: &[Device] = &[
         note: "直接写 PG7，绕过实时面（对照用）",
     },
     Device {
+        path: "/stat/console",
+        read: Some(read_console),
+        write: None,
+        note: "控制台传输层状态：当前通道与 UART 溢出次数",
+    },
+    Device {
         path: "/stat/usb",
         read: Some(read_usb),
         write: None,
@@ -198,6 +204,24 @@ fn read_log(w: &mut dyn Write) -> Result<(), ()> {
 const GPIOG: usize = 0x5802_1800;
 const RCC_AHB4ENR: usize = 0x5802_44E0;
 const ODR: usize = 0x14;
+
+/// `/stat/console`：当前控制台与 UART 溢出计数。
+///
+/// 特意把 UART 溢出单独暴露出来：它是"不可信输入把通道压垮"的直接证据，
+/// 而调度器的 `overruns` 是周期溢出，两者不是一回事，不能混在一个名字下。
+fn read_console(w: &mut dyn Write) -> Result<(), ()> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let name = match crate::cli::console() {
+        crate::cli::Console::Rtt => "rtt",
+        crate::cli::Console::Uart => "uart",
+        crate::cli::Console::Usb => "usb",
+    };
+    let _ = writeln!(w, "console       {}", name);
+    let _ = writeln!(w, "uart_overruns {}", crate::uart::RX_OVERRUNS.load(Relaxed));
+    let _ = writeln!(w, "usb_rx_bytes  {}", crate::usb_cdc::RX_BYTES.load(Relaxed));
+    let _ = writeln!(w, "usb_rx_drop   {}", crate::usb_cdc::RX_DROPPED.load(Relaxed));
+    Ok(())
+}
 
 fn read_usb(w: &mut dyn Write) -> Result<(), ()> {
     crate::usb_cdc::report(w);

@@ -883,3 +883,60 @@ serial port produces no visible response at all — it would be printed to the c
 looking at. This is the kind of thing that reads as "the command hung".
 
 USB also starts automatically now (`USB_AUTOSTART`), so plugging the cable in is enough.
+
+
+### P2's actual question, answered
+
+The load experiment ran on the management plane: 2000 commands (32,000 bytes) pushed through the CDC
+channel in a single write, far beyond any internal buffer.
+
+| Metric | Value |
+|---|---|
+| `rx_bytes` | **32,030** — nothing lost |
+| `rx_dropped` | **0** |
+| `rx_pending` | 0 — backlog fully drained |
+| `overruns` (scheduler period overruns) | **0** |
+| `tick_missed` | **0** |
+| host write duration | 3,784 ms ≈ 8.4 KB/s |
+
+**The real-time plane did not move.** 32 KB of untrusted traffic through the management channel, and
+neither `tick_missed` nor the scheduler's `overruns` incremented. That is the P2 claim, measured.
+Note the throughput: 8.4 KB/s is bounded by the CLI's per-command processing, not by USB — 12 Mbps
+is nowhere near the limit, so the management plane is not transport-bound.
+
+### An open issue: the UART console wedges under the same flood
+
+The same 2000 commands sent over UART (115200, no flow control) leave the serial console dead: about
+one command's worth of output appears, then silence. Collected evidence:
+
+| Check | Result |
+|---|---|
+| `CFSR` / `HFSR` | `0` / `0` — no fault |
+| `CYCCNT` | advancing — the CPU is running |
+| `USART1 CR1` | `0x0000000D` — UE/RE/TE all enabled |
+| `USART1 ISR` | `0x006010D8` — **ORE set, RXNE clear**, TC and TXE set |
+| a reset | clears `ORE` and the console returns immediately |
+
+`ORE` staying set while `RXNE` stays clear means **nothing is reading the UART** — the CLI is not
+being reached at all, so it never gets the chance to clear the overflow. The LOAD task is therefore
+stuck somewhere, while the higher-priority real-time task keeps running (hence no `tick_missed`).
+
+Three candidate causes were tested and **none of them fixed it**:
+
+1. *Overflow handling.* `try_read` ignored `ORE`, which does block `RXNE` permanently. The handler
+   was added, including the necessary re-read of `ISR` after clearing — still wedges. Correct fix,
+   wrong cause.
+2. *Unbounded work per iteration.* `cli::poll` drained **all** available input in one pass
+   (`while let Some(b) = read_byte()`), which can occupy the LOAD task indefinitely under sustained
+   input. Now bounded to `RD_BUDGET = 64` bytes per pass — still wedges. Correct fix, wrong cause.
+3. *A command switching the firmware out of CLI mode.* There is no such command; ruled out.
+
+Both fixes are kept because they are independently right, but **neither is the cause**, and the
+wedge remains unexplained. The evidence points at the LOAD task not reaching `cli::poll()` at all —
+next step is to find where it stops, by placing the same kind of pin markers used to localise the USB
+hang: one at the top of `load_iteration`, one before `cli::poll`, one inside it.
+
+Worth noting what this episode demonstrates in a small way: **an untrusted channel can take out a
+control path without the real-time plane noticing.** The RT task kept its 1 ms rhythm throughout
+while the console was dead — which is exactly the isolation P2 argues for, and also a reminder that
+"the real-time plane is fine" is not the same as "the system is fine".

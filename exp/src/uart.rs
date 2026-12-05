@@ -29,6 +29,7 @@ const CR1_UE: u32 = 1 << 0;
 const CR1_RE: u32 = 1 << 2;
 const CR1_TE: u32 = 1 << 3;
 const ISR_RXNE: u32 = 1 << 5;
+const ISR_ORE: u32 = 1 << 3;
 const ISR_TXE: u32 = 1 << 7;
 
 // GPIO 寄存器偏移
@@ -94,8 +95,39 @@ pub static UART_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// 不阻塞地取一个字节。
+/// UART 接收溢出次数。非零说明输入到达速度超过了 CLI 的消费速度。
+pub static RX_OVERRUNS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 pub fn try_read() -> Option<u8> {
-    if rd(USART1 + ISR) & ISR_RXNE != 0 {
+    let isr = rd(USART1 + ISR);
+
+    // 必须先处理 ORE。
+    //
+    // STM32 的 USART 一旦溢出（ORE），**新数据不再置 RXNE**，直到溢出被清掉。
+    // 只看 RXNE 的读法于是会把输入通道永久堵死：
+    // 现象是"控制台回到第一条命令的输出之后就再无任何反应"，而 CPU 仍在跑、
+    // 也没有 fault、TXE 也正常 —— 完全指不到这里。
+    //
+    // 清 ORE 的办法是读一次 RDR（读 ISR 已在上面做过）。
+    // 被覆盖的那个字节本来就丢了，所以直接丢弃并计数。
+    // 注意这里**必须重试一次**，不能清完就 `return None`。
+    //
+    // 在持续溢出时（主机连发命令），每一轮进来都先撞上 ORE。若清完就返回"没有数据"，
+    // 那么 CLI 永远拿不到任何字节 —— 通道看起来就是死的，而 ORE 却确实被清了。
+    // 实测正是如此：改了 ORE 处理之后，控制台只在第一条命令后就没反应，
+    // `ISR` 里 ORE 反复被清、RXNE 却始终读不到。
+    //
+    // 正确顺序：清 ORE（读 ISR 已在上面做过，再读 RDR）→ 重新读 ISR → 若 RXNE 已置则取字节。
+    let isr = if isr & ISR_ORE != 0 {
+        let _ = rd(USART1 + RDR);
+        RX_OVERRUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        rd(USART1 + ISR)
+    } else {
+        isr
+    };
+
+    if isr & ISR_RXNE != 0 {
         Some(rd(USART1 + RDR) as u8)
     } else {
         None
