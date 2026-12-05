@@ -16,6 +16,7 @@ mod dev;
 mod pin;
 mod ctl;
 mod admit;
+mod usb;
 mod uart;
 mod context;
 mod crit;

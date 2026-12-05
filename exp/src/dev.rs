@@ -65,6 +65,12 @@ pub static DEVICES: &[Device] = &[
         note: "直接写 PG7，绕过实时面（对照用）",
     },
     Device {
+        path: "/stat/usb",
+        read: Some(read_usb),
+        write: None,
+        note: "USB 设备端状态（Stage 1：只上总线，无描述符）",
+    },
+    Device {
         path: "/ctl/sched/admit",
         read: Some(read_admit),
         write: Some(write_admit),
@@ -192,6 +198,11 @@ fn read_log(w: &mut dyn Write) -> Result<(), ()> {
 const GPIOG: usize = 0x5802_1800;
 const RCC_AHB4ENR: usize = 0x5802_44E0;
 const ODR: usize = 0x14;
+
+fn read_usb(w: &mut dyn Write) -> Result<(), ()> {
+    crate::usb::report(w);
+    Ok(())
+}
 
 /// `/ctl/sched/admit` 读：预算与受理统计。
 fn read_admit(w: &mut dyn Write) -> Result<(), ()> {

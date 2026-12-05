@@ -580,3 +580,42 @@ capacity stayed at five.
 
 This is the whole point of declaring costs and measuring them separately: the declaration is a
 claim, `/stat/crit` is the check, and when they disagree the claim is wrong.
+
+
+### P2 transport: USB CDC instead of Ethernet
+
+Ethernet is not available on this board (see the hardware notes: no PHY, no RJ45), and a wired network
+is not usable at school either. USB is: the Type-C socket is wired straight to `PA11`/`PA12`, the chip
+has an on-chip FS PHY, and on the host side it simply becomes a COM port. 12 Mbps is an order of
+magnitude slower than 100BASE-TX, but P2 exists to show that **an untrusted management plane cannot
+disturb the real-time plane** — not to move bytes. A slower link makes backpressure easier to
+provoke, not harder.
+
+**Stage 1 (done): the device is on the bus.** No descriptors yet.
+
+| Register | Value | Meaning |
+|---|---|---|
+| `PWR_CR3` | `0x07000042` | `USB33DEN` + `USBREGEN` + **`USB33RDY`** |
+| `RCC_CR` | `0x0000f025` | HSI48 **on and ready** |
+| `RCC_D2CCIP2R` | `0x00300000` | `USBSEL = 0b11` → HSI48 |
+| `GUSBCFG` | `0x40001440` | `FDMOD` + `PHYSEL` (FS serial PHY) |
+| `GOTGCTL` | `0x030d0000` | `BSESVLD` — **VBUS is valid, a host is present** |
+| `DSTS` | `0x00410803` | enumerating as **full speed**, then `SUSPST = 1` |
+
+`GINTSTS` showed `ENUMDNE` (enumeration done) immediately after connecting, and the first `DSTS`
+snapshot was `0x00000002` — not suspended. So the host reset and enumerated the device, then
+**suspended the port because every control request went unanswered**.
+
+That is the expected Stage 1 result: a device with a valid pull-up and no descriptors is exactly what
+a host gives up on. It is also the reason Stage 2 exists.
+
+### Why this is staged rather than one push
+
+A USB device that never enumerates presents almost no symptoms — "nothing happens". Building the
+whole stack in one go would stack descriptor bugs, EP0 state-machine bugs and FIFO bugs into a single
+uninformative failure. Stage 1 pins down the electrical and clock chain (regulator, HSI48, USBSEL,
+core reset, connect) so that any later failure can only be in the descriptors or the control path.
+
+The one trap worth naming: **`PWR_CR3.USB33DEN`**. Without the internal USB regulator enabled, the
+PHY has no supply and the bus shows nothing at all — a symptom indistinguishable from "my code never
+ran". It is the first thing Stage 1 does, and it waits for `USB33RDY` rather than assuming.

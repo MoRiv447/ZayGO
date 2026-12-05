@@ -118,6 +118,17 @@ pub fn execute(line: &str, out: &mut dyn Write) {
                 },
             }
         }
+        "usbup" => {
+            // 手动起 USB：先不上电就接总线，调试时想看寄存器可以先 cat /stat/usb
+            match crate::usb::init_device() {
+                Ok(()) => {
+                    let _ = writeln!(out, "ok, USB 已接上总线（无描述符，主机会报错，属预期）");
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "err: {}", e);
+                }
+            }
+        }
         "echo" => {
             // 形式必须是 `echo <text> > <path>`；`>` 只在后半段找
             let rest = rest.trim();
@@ -160,6 +171,7 @@ fn help(out: &mut dyn Write) {
     let _ = writeln!(out, "  cat <path>             读一个设备");
     let _ = writeln!(out, "  echo <text> > <path>   向设备提交内容");
     let _ = writeln!(out, "  help                   这段说明");
+    let _ = writeln!(out, "  usbup                  启动 USB 设备端（Stage 1）");
     let _ = writeln!(out, "");
     let _ = writeln!(out, "所有写入都是「提交请求」，由实时面执行后确认；读取永不阻塞。");
 }
