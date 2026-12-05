@@ -119,13 +119,35 @@ pub fn try_read() -> Option<u8> {
     // `ISR` 里 ORE 反复被清、RXNE 却始终读不到。
     //
     // 正确顺序：清 ORE（读 ISR 已在上面做过，再读 RDR）→ 重新读 ISR → 若 RXNE 已置则取字节。
-    let isr = if isr & ISR_ORE != 0 {
+    if isr & ISR_ORE != 0 {
+        // 清溢出：读 ISR（上面已读）再读 RDR。
         let _ = rd(USART1 + RDR);
         RX_OVERRUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        rd(USART1 + ISR)
-    } else {
-        isr
-    };
+
+        // **清完之后必须等一小会儿再判断有没有新字节。**
+        //
+        // 这里是整条饿死链的最后一环，也是最不直观的一环：
+        // ORE 置位时 RXNE 是清的（那个字节已经丢了），所以"清完立刻查 RXNE"
+        // 必然读到 0 —— 于是每次调用都返回 None。
+        // 而 CLI 的输入循环是 `while let Some(b) = read_byte()`，**遇到第一个 None 就退出**，
+        // 结果每轮只清一次溢出、一个字节都不消费。
+        // 洪水期间 ORE 始终被新数据重新置起，于是通道永久饿死：
+        // 消费约 900 B/s，而数据以 11.5 KB/s 到达。
+        //
+        // 正确做法：清掉溢出后等下一个字节真的到达（115200 下一个字节约 87 us），
+        // 再决定返回。等待有界，仍然是非阻塞语义。
+        let mut spins = 0u32;
+        loop {
+            let isr2 = rd(USART1 + ISR);
+            if isr2 & ISR_RXNE != 0 {
+                return Some(rd(USART1 + RDR) as u8);
+            }
+            spins += 1;
+            if spins > 20_000 {
+                return None;
+            }
+        }
+    }
 
     if isr & ISR_RXNE != 0 {
         Some(rd(USART1 + RDR) as u8)

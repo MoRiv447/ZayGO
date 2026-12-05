@@ -11,6 +11,12 @@ use crate::crit;
 use crate::sched;
 use crate::time;
 
+/// 诊断标记开关。定位完成后设回 false —— 它每次迭代要多花约 3.6ms。
+///
+/// 只在排查时开：开了以后 LOAD 任务的迭代频率会明显下降，
+/// 实时任务不受影响（它是抢占式的），但管理面的处理速度会变慢。
+const DIAG_MARKS: bool = false;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
     /// 实验 01 L-A：极轻空转（只有取指与分支，无内存访问）。
@@ -86,6 +92,7 @@ pub fn advance_stage() -> bool {
 /// 这样抢占点足够密集，才能测到真实的响应延迟分布。
 #[inline(never)]
 pub fn load_iteration() {
+
     // 控制面轮询：USB 不用中断，避免控制面拿到高于实时任务的机会。
     crate::usb_cdc::poll();
 
@@ -115,7 +122,21 @@ pub fn load_iteration() {
         Mode::Spin => spin_round(),
         Mode::Web => web_round(),
         Mode::Mask => mask_round(),
-        Mode::Cli => crate::cli::poll(),
+        Mode::Cli => {
+            // 用脉冲个数报告**当前控制台是谁**：
+            //   1 个 = uart，2 个 = usb，3 个 = rtt
+            // 这比读内存地址可靠 —— 报的就是运行时真正在用的那个值。
+            if DIAG_MARKS {
+                let n = match crate::cli::console() {
+                    crate::cli::Console::Uart => 1,
+                    crate::cli::Console::Usb => 2,
+                    crate::cli::Console::Rtt => 3,
+                };
+                crate::pin::blink(n);
+            }
+            crate::cli::poll();
+
+        }
     }
 }
 

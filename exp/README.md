@@ -940,3 +940,48 @@ Worth noting what this episode demonstrates in a small way: **an untrusted chann
 control path without the real-time plane noticing.** The RT task kept its 1 ms rhythm throughout
 while the console was dead — which is exactly the isolation P2 argues for, and also a reminder that
 "the real-time plane is fine" is not the same as "the system is fine".
+
+
+### Localising the UART wedge: two hypotheses killed by measurement
+
+Pin markers were placed at three points in the LOAD path, distinguished by **pulse count per group**
+(1 = `load_iteration` entry, 2 = before `cli::poll()`, 3 = after it returns). One capture then tells
+which of the three the firmware reached.
+
+**First attempt was unreadable, and the fault was mine again.** Each `blink()` ended with a 300 µs
+low period, so the gap *inside* a group and the gap *between* groups were identical. A grouping
+analysis of that signal concludes "every group has one pulse" no matter what actually happened — and
+that is exactly the wrong conclusion I drew from it ("only A runs, so the CLI is never called"). The
+marker now ends with an extra 2 ms low so the groups are separable. **A marker must make the
+distinction it is supposed to support, not just be visible.**
+
+With readable markers, over 15 s:
+
+```
+group sizes: {1: 1429, 2: 1429, 3: 1429}   — A, B and C all execute, evenly, all the way through
+```
+
+So `cli::poll()` **is** being called and **does** return, before, during and after the flood. The
+first hypothesis — "the LOAD task is stuck" — is dead.
+
+The console state was then encoded into the pulse count (1 = uart, 2 = usb, 3 = rtt) and the flood
+repeated:
+
+```
+group sizes: {1: 3003}   — the console is uart for the entire capture, never changes
+```
+
+The second hypothesis — "something switched the console away from UART, so nothing reads it" — is
+also dead.
+
+What the same capture did show is that the LOAD iteration rate **halves** after the flood, from
+about 347/s to 162/s, and never recovers. That points at per-iteration cost rather than a stall: the
+`try_read` overrun path now waits for the next byte, and the CLI's `while let Some(b)` loop exits at
+the first `None`, so an iteration can spend milliseconds to consume a single byte. At 162 B/s against
+11.5 KB/s arriving, the backlog only grows.
+
+That is where it stands: the wedge is understood well enough to name the mechanism (consumption rate
+collapses below arrival rate, so the overrun never clears for long), but **not yet fixed**. The fix
+to try next is to make the drain loop keep going across transient `None` results instead of treating
+the first one as "no more input" — the arrival rate is only 87 µs per byte, so a `None` followed
+immediately by a retry is the normal case, not the end of input.
