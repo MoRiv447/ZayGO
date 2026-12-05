@@ -28,6 +28,11 @@ pub struct Cli {
     len: usize,
     /// 还没打过的提示符是否需要重画（上一次输出不以换行结尾时为真）
     pub dirty: bool,
+    /// 因超长被整行丢弃的次数。
+    ///
+    /// 非零说明有不信任输入把行缓冲填满了 —— 这正是"不可信通道"留下的痕迹，
+    /// 值得能观察到，而不是悄悄吞掉。
+    pub dropped_lines: u32,
 }
 
 impl Cli {
@@ -36,6 +41,7 @@ impl Cli {
             buf: [0; LINE_MAX],
             len: 0,
             dirty: false,
+            dropped_lines: 0,
         }
     }
 
@@ -68,6 +74,20 @@ impl Cli {
                     self.len += 1;
                     // 回显，让串口终端有本地回显的效果
                     let _ = write!(out, "{}", b as char);
+                } else {
+                    // **超长就丢弃整行并重新同步。**
+                    //
+                    // 不能只是"装满之后静默忽略"：那样行缓冲会永久停在 LINE_MAX，
+                    // 而后面每一个字节都不回显、也永远结束不了这一行 ——
+                    // 控制台就此彻底静默，连正常的短命令都再也执行不了。
+                    //
+                    // 实测触发路径：串口被持续灌数据时接收溢出，`\r` 恰好反复被丢弃，
+                    // 于是行永远收不到终止符。回显正好停在 96（LINE_MAX）就是证据。
+                    //
+                    // 丢弃而不是截断执行：截断会拿半条命令去执行，
+                    // 在不信任输入的场景下宁可什么都不做。
+                    self.len = 0;
+                    self.dropped_lines += 1;
                 }
                 None
             }
@@ -263,6 +283,12 @@ pub fn set_console(c: Console) {
 /// 64 字节 ≈ 一条典型命令，也够一轮里把一行收完。
 const RD_BUDGET: u32 = 64;
 
+/// 输入活跃时，连续空读多少次才认为本轮输入已尽。
+///
+/// 每次空读之间会等半个字符时间，所以 8 次 ≈ 0.7ms，
+/// 足够跨过 115200 下 87us 的字节间隔，又不会把一轮拖长。
+const RD_MISS_LIMIT: u32 = 8;
+
 /// 是否回放内置脚本。串口模式下关掉，以便真正测试交互输入。
 const RUN_SCRIPT: bool = false;
 
@@ -410,9 +436,40 @@ pub fn poll() {
         // 一旦输入速率超过消费速率就变成饥饿。给它一个每轮的固定上限，
         // 剩下的字节留在硬件/环形缓冲里，下一轮再取。
         let mut tmp = [0u8; LINE_MAX];
+        // **区分"空闲"与"输入活跃"**，这是修掉 UART 饿死的关键。
+        //
+        // 原来的 `while let Some(b) = read_byte()` 有两个毛病合在一起：
+        //   1. 遇到第一个 None 就退出 —— 而 115200 下一个字节要 87us，
+        //      一次"没读到"只代表此刻没有，不代表本轮输入结束；
+        //   2. 每轮最多只消费到"第一个空为止"的那几个字节。
+        // 灌数据时 UART 持续溢出、ORE 反复置位，结果消费速率远低于到达速率，
+        // 积压单调增长 —— 通道看起来就是死的。
+        //
+        // 现在的策略：
+        //   - 本轮还没读到任何字节 ⇒ 立刻返回。空闲时不能空转，
+        //     否则每次迭代白等几百微秒，LOAD 任务会把 CPU 占满。
+        //   - 本轮已经读到过字节 ⇒ 带着容忍继续排空，中间允许短暂空读
+        //     （等半个字符的时间再试），把积压一次吃完。
         let mut budget = RD_BUDGET;
+        let mut misses = 0u32;
+        let mut got_any = false;
         while budget > 0 {
-            let Some(b) = read_byte() else { break };
+            let b = match read_byte() {
+                Some(b) => {
+                    got_any = true;
+                    misses = 0;
+                    b
+                }
+                None => {
+                    if !got_any || misses >= RD_MISS_LIMIT {
+                        break;
+                    }
+                    misses += 1;
+                    // 等半个字符的时间（115200 下约 87us 一个字节），再试一次
+                    cortex_m::asm::delay(2_000);
+                    continue;
+                }
+            };
             budget -= 1;
             let mut tn = 0usize;
             out(|w| {

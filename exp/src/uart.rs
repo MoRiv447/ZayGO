@@ -136,10 +136,22 @@ pub fn try_read() -> Option<u8> {
         //
         // 正确做法：清掉溢出后等下一个字节真的到达（115200 下一个字节约 87 us），
         // 再决定返回。等待有界，仍然是非阻塞语义。
+        // **在循环里反复清 ORE**，而不是清一次就死等 RXNE。
+        //
+        // 这是最后一环，也是最容易想错的一环：清掉 ORE 之后，只要新字节还在到达，
+        // ORE 会被**再次**置位，而 ORE 一置位 RXNE 就被压住。
+        // 于是"清一次 → 等 RXNE"永远等不到，每次调用都空手返回 None，
+        // CLI 就在等输入 —— 表现为通道完全死掉，而字节其实全被丢掉了。
+        //
+        // 正确做法是把它当成一次"冲刷"：循环里每发现 ORE 就再清一次，
+        // 直到真的拿到一个字节为止。丢弃的是已经溢出丢掉的那些，拿到的才是有效数据。
         let mut spins = 0u32;
         loop {
             let isr2 = rd(USART1 + ISR);
-            if isr2 & ISR_RXNE != 0 {
+            if isr2 & ISR_ORE != 0 {
+                let _ = rd(USART1 + RDR);
+                RX_OVERRUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            } else if isr2 & ISR_RXNE != 0 {
                 return Some(rd(USART1 + RDR) as u8);
             }
             spins += 1;

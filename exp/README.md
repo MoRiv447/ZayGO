@@ -985,3 +985,37 @@ collapses below arrival rate, so the overrun never clears for long), but **not y
 to try next is to make the drain loop keep going across transient `None` results instead of treating
 the first one as "no more input" — the arrival rate is only 87 µs per byte, so a `None` followed
 immediately by a retry is the normal case, not the end of input.
+
+
+### Four fixes tried; the wedge survives all of them
+
+`try_read` and `feed` were both hardened against overrun. None of it restored the console under the
+flood:
+
+| attempt | change | result |
+|---|---|---|
+| 1 | clear `ORE` in `try_read` (it suppresses `RXNE` permanently) | still wedges |
+| 2 | bound the drain loop to 64 bytes per iteration | still wedges |
+| 3 | allow transient `None` inside a drain burst (8 misses, 30 µs apart) | still wedges |
+| 4 | flush `ORE` repeatedly **inside** the wait loop, not once | still wedges |
+| 5 | discard the whole line when the buffer hits `LINE_MAX`, to resynchronise | still wedges |
+
+All five are defensible improvements and are kept. None of them is the cause.
+
+**The measurement that matters, and the contradiction it leaves:**
+
+- ~96 characters of echo appear, then silence. **96 is exactly `LINE_MAX`** — so the CLI consumes
+  bytes up to the buffer limit and then produces nothing more.
+- After that, `USART1.ISR` reads `0x006010D8`: **`ORE` set, `RXNE` clear**.
+- `ORE` staying set across many seconds means **nothing is reading the UART** — any call to
+  `try_read` would clear it (attempts 1 and 4 both do).
+- But the pin markers showed `cli::poll()` being entered and returning, evenly, throughout.
+
+Those two statements cannot both be true. Either `cli::poll()` is not reaching `read_byte()` despite
+running, or `USART1.ISR` is not what the code path reads. That contradiction is the state of the
+investigation, and it is worth stating plainly rather than inventing a sixth theory.
+
+**Next step (not yet done):** put the marker on `read_byte()` itself — one pulse per call — and count
+pulses per `cli::poll` invocation. That answers, without inference, whether the input path is entered
+at all. If it is entered and `ORE` still persists, then the read is not hitting the register the ISR
+dump shows, and the register map assumption (`USART1 = 0x40011000`) becomes the suspect.
