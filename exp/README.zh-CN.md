@@ -628,3 +628,32 @@ Stage 2 写完了 —— 描述符、EP0 控制传输、`SET_ADDRESS`、`SET_CON
 这不像一个正常端点控制寄存器的行为。继续猜下去，正是这个项目反复付代价的那种
 「基于未验证假设往前推」。**下一步：查 RM0468 里 USB_OTG 端点寄存器的语义** ——
 特别是端点配置是否必须在软断开状态下写入，以及 `EPENA` 自置是否意味着核心卡在某个状态里。
+
+
+### 查了 RM0468，按手册顺序重写后仍然失败
+
+手册（62.15.6、62.14.56）恰好点出了第一版的两个错误：
+
+> "On the Enumeration Done interrupt (ENUMDNE) ... **Program the MPSIZ field in OTG_DIEPCTL0**"
+>
+> "Once endpoint 0 is enabled (EPENA ...), the core modifies this register. **The application can
+> only read this register once the core has cleared the endpoint enable bit.**"
+
+也就是说：`MPSIZ` 必须在枚举**之后**写，而且只能在 `EPENA` 已清时写。第一版两条都反着做。
+按手册重写后仍然锁不进去：
+
+| 步骤 | `DIEPCTL0` 读回 |
+|---|---|
+| 臂好收 SETUP | `0x80008000`（EPENA=1、MPSIZ=0） |
+| 写 `EPENA\|EPDIS\|SNAK`（核已 halt，没有别人在写） | `0x00028000` —— EPENA 清掉了 |
+| 再写 `USBAEP \| MPSIZ=64` | `0x00028000` —— **MPSIZ 仍是 0** |
+
+核停住、EPENA 已清、单独写 `MPSIZ=64`，依然被丢弃；而更早的位探测里 `0x1FF` 只锁进 `0x3` ——
+**只有 bit[1:0] 接受写入**。正常的端点控制寄存器不会这样。
+
+这已经不是时序问题。剩下的候选是结构性的：48MHz 内核时钟可能并没真正到核
+（全局寄存器能锁、端点寄存器不能），或者核卡在一个不会退出的状态里。
+两者都需要针对性验证 —— 用 SOF 频率作为时钟见证，以及确认这个 IP 的 `GCCFG.PWRDWN` 语义。
+
+代码保留在 `usb::EP0_EXPERIMENT = false` 后面，出厂路径仍是已验证的 Stage 1。
+保留是为了下次接着查，不是因为它能跑。

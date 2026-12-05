@@ -665,3 +665,34 @@ behaviour of a normal endpoint control register, and guessing at it further woul
 USB_OTG endpoint register semantics in RM0468** — specifically whether endpoint configuration must be
 written while the core is soft-disconnected, and whether `EPENA` self-setting indicates the core is
 in a state it has not left.
+
+
+### RM0468 was consulted, and the prescribed order still fails
+
+The manual (62.15.6, 62.14.56) explains both mistakes in the first attempt:
+
+> "On the Enumeration Done interrupt (ENUMDNE) ... **Program the MPSIZ field in OTG_DIEPCTL0**"
+>
+> "Once endpoint 0 is enabled (EPENA ...), the core modifies this register. **The application can
+> only read this register once the core has cleared the endpoint enable bit.**"
+
+`MPSIZ` must be written *after* enumeration, and only while `EPENA` is clear. The first version did
+the opposite on both counts. Rewritten to follow the manual, it still does not latch:
+
+| step | `DIEPCTL0` reads |
+|---|---|
+| armed for SETUP | `0x80008000` (EPENA=1, MPSIZ=0) |
+| after `EPENA|EPDIS|SNAK` (core halted, nothing else writing) | `0x00028000` — EPENA cleared |
+| after writing `USBAEP | MPSIZ=64` | `0x00028000` — **MPSIZ still 0** |
+
+With the core halted and `EPENA` cleared, a bare `MPSIZ = 64` write is still dropped, while an
+earlier probe showed `0x1FF` latching as `0x3` — **only bits [1:0] ever take**. A working endpoint
+control register does not behave that way.
+
+This is no longer a sequencing question. The remaining candidates are structural: the 48 MHz kernel
+clock may not actually be reaching the core (global registers latch, endpoint registers do not), or
+the core is stuck in a state it never leaves. Both need targeted checks — SOF cadence as a clock
+witness, and the `GCCFG.PWRDWN` semantics for this IP.
+
+The code is kept behind `usb::EP0_EXPERIMENT = false`; the shipped path stays at the verified
+Stage 1. It is preserved to be continued, not because it works.

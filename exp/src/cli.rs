@@ -120,9 +120,9 @@ pub fn execute(line: &str, out: &mut dyn Write) {
         }
         "usbup" => {
             // 手动起 USB：先不上电就接总线，调试时想看寄存器可以先 cat /stat/usb
-            match crate::usb::init_device() {
+            match crate::usb::enable_device() {
                 Ok(()) => {
-                    let _ = writeln!(out, "ok, USB 已接上总线（Stage 1：无描述符，主机会报 err=43，属预期）");
+                    let _ = writeln!(out, "ok, USB 已上总线，EP0 就绪（枚举完成后再设包长）");
                 }
                 Err(e) => {
                     let _ = writeln!(out, "err: {}", e);

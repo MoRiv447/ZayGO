@@ -86,6 +86,12 @@ pub fn advance_stage() -> bool {
 /// 这样抢占点足够密集，才能测到真实的响应延迟分布。
 #[inline(never)]
 pub fn load_iteration() {
+    // 控制面轮询：USB 不用中断，避免控制面拿到高于实时任务的机会。
+    // 只在 EP0 实验打开时轮询 —— 默认路径没有 EP0 要服务。
+    if crate::usb::EP0_EXPERIMENT {
+        let _ = crate::usb::poll();
+    }
+
 
     match mode() {
         Mode::Idle => {
