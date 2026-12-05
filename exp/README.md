@@ -696,3 +696,47 @@ witness, and the `GCCFG.PWRDWN` semantics for this IP.
 
 The code is kept behind `usb::EP0_EXPERIMENT = false`; the shipped path stays at the verified
 Stage 1. It is preserved to be continued, not because it works.
+
+
+### The comparison found a real gap — and it still was not the cause
+
+Following the vendor's own configuration (`.ioc`: `PA11/PA12 = USB_OTG_HS`, `USBCLKSOURCE_HSI48`,
+`Device_Only_FS` — all identical to this firmware) the next step was to diff against
+`USB_DevInit()` in `stm32h7xx_ll_usb.c`. That diff found one step this code had never done:
+
+```c
+/* Restart the Phy Clock */
+USBx_PCGCCTL = 0U;            // stm32h7xx_ll_usb.c:330
+```
+
+`PCGCCTL` (0xE00) holds `STPPCLK` (bit 0, stop PHY clock) and `GATEHCLK` (bit 1, gate HCLK). If either
+survives the core reset, **global registers still latch (AHB domain) while endpoint registers do
+not** — which would explain `GUSBCFG` writing correctly and `MPSIZ` never latching.
+
+It was added, along with the rest of `USB_DevInit`'s endpoint-clearing sequence and its interrupt
+mask. Verified applied:
+
+```
+PCGCCTL   0x00000000      (PHY clock running, HCLK ungated)
+GCCFG     0x00210000      (PWRDWN + VBDEN)
+DIEPCTL0  0x80008000      MPSIZ still 0
+```
+
+**So `PCGCCTL` was not the cause either.** The epilogue is unchanged: SETUP packets arrive (now 4),
+no IN data leaves.
+
+### Conclusion: stop hand-writing the OTG core
+
+Three rounds of register-level debugging (descriptor timing, EP0 enable ordering, PHY clock) have
+each found a genuine defect and each failed to move the needle. The remaining defect is somewhere in a
+sequence the vendor driver already encodes correctly.
+
+That is the point at which reimplementation stops being cheaper than adoption. The two options:
+
+| Option | Cost | Risk |
+|---|---|---|
+| `stm32-usbd` + `usb-device` + `usbd-serial` (Rust, no_std, the equivalent of HAL_PCD) | three crates, same programming model as the rest of this firmware | low — this stack is what the Rust embedded ecosystem uses for STM32 USB |
+| Vendor ST C HAL (`USB_DevInit` + PCD) | C interop, build-system work | low for USB, but drags C into a Rust firmware |
+
+Either way the hand-written `usb.rs` EP0 code should be replaced rather than repaired. It stays in
+the tree behind `EP0_EXPERIMENT` only as a record of what was tried.

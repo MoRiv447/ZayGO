@@ -657,3 +657,44 @@ Stage 2 写完了 —— 描述符、EP0 控制传输、`SET_ADDRESS`、`SET_CON
 
 代码保留在 `usb::EP0_EXPERIMENT = false` 后面，出厂路径仍是已验证的 Stage 1。
 保留是为了下次接着查，不是因为它能跑。
+
+
+### 对照确实找出一个真实缺口 —— 但它仍不是病因
+
+按厂商自己的配置对照（`.ioc`：`PA11/PA12 = USB_OTG_HS`、`USBCLKSOURCE_HSI48`、`Device_Only_FS`
+—— 与本固件完全一致），下一步是与 `stm32h7xx_ll_usb.c` 里的 `USB_DevInit()` 逐段比。
+比出了一处本代码从未做过的步骤：
+
+```c
+/* Restart the Phy Clock */
+USBx_PCGCCTL = 0U;            // stm32h7xx_ll_usb.c:330
+```
+
+`PCGCCTL`（0xE00）里有 `STPPCLK`（bit0，停 PHY 时钟）和 `GATEHCLK`（bit1，门控 HCLK）。
+这两个位若在内核复位后仍然置着，就会出现**全局寄存器照常锁存（AHB 域）、端点寄存器却写不进**
+的现象 —— 正好对应 `GUSBCFG` 写得进、`MPSIZ` 锁不住。
+
+已补上，同时补齐了 `USB_DevInit` 的端点清理序列与中断屏蔽。确认生效：
+
+```
+PCGCCTL   0x00000000      PHY 时钟已恢复、HCLK 未门控
+GCCFG     0x00210000      PWRDWN + VBDEN
+DIEPCTL0  0x80008000      MPSIZ 仍是 0
+```
+
+**所以 `PCGCCTL` 也不是病因。** 结局没变：SETUP 收得到（现在 4 个），IN 数据发不出去。
+
+### 结论：不再手写 OTG 内核
+
+三轮寄存器级排查（描述符时机、EP0 使能顺序、PHY 时钟）每一轮都找出了真实缺陷，
+每一轮都没能让指针动起来。剩下的缺陷藏在某个厂商驱动已经写对了的序列里。
+
+到了这一步，"重写"已经不比"采用"便宜了。两个选项：
+
+| 方案 | 代价 | 风险 |
+|---|---|---|
+| `stm32-usbd` + `usb-device` + `usbd-serial`（Rust、no_std，等价于 HAL_PCD） | 三个 crate，编程模型与固件其余部分一致 | 低 —— Rust 嵌入式生态里 STM32 USB 就用这套 |
+| 厂商 ST C HAL（`USB_DevInit` + PCD） | 要 C 互操作，构建系统要改 | USB 本身风险低，但会把 C 拖进一个 Rust 固件 |
+
+不管走哪条，手写的 `usb.rs` EP0 代码都应当**替换而不是修补**。
+它留在 `EP0_EXPERIMENT` 后面，只作为"试过什么"的记录。

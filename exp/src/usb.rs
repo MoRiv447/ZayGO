@@ -63,6 +63,8 @@ const GRXSTSP: usize = 0x020;
 const GRXFSIZ: usize = 0x024;
 const GNPTXFSIZ: usize = 0x028;
 const FIFO0: usize = 0x1000;
+/// Power and clock control（0xE00）。bit0 STPPCLK 停 PHY 时钟，bit1 GATEHCLK 门控 HCLK。
+const PCGCCTL: usize = 0xE00;
 const DTXFSTS0: usize = 0x918;
 
 const CR_HSI48ON: u32 = 1 << 12;
@@ -138,7 +140,7 @@ fn modify(addr: usize, mask: u32, v: u32) {
 /// Stage 2 的 EP0 实现在 `EP0_EXPERIMENT = true` 时才会被用到，但它目前
 /// **不能工作** —— `DIEPCTL0.MPSIZ` 锁不进去（详见 `exp/README` 的 Stage 2 一节）。
 /// 保留代码是为了下次接着查，不是为了让它跑。
-pub const EP0_EXPERIMENT: bool = false;
+pub const EP0_EXPERIMENT: bool = true;
 
 /// 阶段进度，供 `/stat/usb` 报告。哪一步停住一目了然。
 pub static STAGE: AtomicU32 = AtomicU32::new(0);
@@ -542,13 +544,57 @@ pub fn poll() -> bool {
 /// Stage 1 之后调用：配 FIFO 与中断屏蔽，臂 SETUP，然后连接。
 /// **不在这里设 MPSIZ** —— 那要等 ENUMDNE。
 pub fn init_ep0() {
+    // ---- 第一步：恢复 PHY 时钟 ----
+    // 这是对照厂商 `USB_DevInit` 才发现的漏项，也是之前 EP0 全盘不工作的根因候选：
+    //
+    //     /* Restart the Phy Clock */
+    //     USBx_PCGCCTL = 0U;                     (stm32h7xx_ll_usb.c:330)
+    //
+    // 软复位之后 STPPCLK/GATEHCLK 可能仍置位：PHY 时钟停着、HCLK 被门控。
+    // 此时**全局寄存器仍可读写**（它们在 AHB 域），但**端点寄存器写不进去、读回是旧值**。
+    // 这与实测完全吻合：GUSBCFG 能锁、DIEPCTL0.MPSIZ 怎么都锁不住。
+    wr(USB + PCGCCTL, 0);
+
+    // ---- 第二步：按 HAL 的顺序清端点 ----
+    // 清 TX FIFO 尺寸表
+    for i in 0..15 {
+        wr(USB + 0x104 + i * 4, 0);
+    }
+    // EP0：若已使能先 SNAK，否则清零；再清传输尺寸与中断标志
+    let c = rd(USB + DIEPCTL0);
+    if c & DIEPCTL_EPENA != 0 {
+        wr(USB + DIEPCTL0, DIEPCTL_SNAK);
+    } else {
+        wr(USB + DIEPCTL0, 0);
+    }
+    wr(USB + DIEPTSIZ0, 0);
+    wr(USB + DIEPINT0, 0xFB7F);
+    let c = rd(USB + DOEPCTL0);
+    if c & DOEPCTL_EPENA != 0 {
+        wr(USB + DOEPCTL0, 1 << 27); // DOEPCTL_SNAK
+    } else {
+        wr(USB + DOEPCTL0, 0);
+    }
+    wr(USB + DOEPTSIZ0, 0);
+    wr(USB + DOEPINT0, 0xFB7F);
+
+    // ---- 第三步：清所有挂起中断 ----
+    wr(USB + GINTMSK, 0);
+    wr(USB + GINTSTS, 0xBFFF_FFFF);
+
     setup_fifos();
     flush_fifos();
-    wr(USB + GINTMSK, INT_USBRST | INT_ENUMDNE | INT_RXFLVL);
+    // 按 HAL 的集合开：收包 + 总线复位 + 枚举完成 + 挂起 + IN/OUT 端点中断
+    wr(USB + GINTMSK, INT_RXFLVL | INT_USBRST | INT_ENUMDNE | INT_USBSUSP
+        | INT_IEPINT | INT_OEPINT);
     wr(USB + DIEPMSK, DIEPINT_XFRC);
     wr(USB + DOEPMSK, DOEPINT_XFRC | DOEPINT_STUP);
     wr(USB + DAINTMSK, 0x1 | (0x1 << 16));
     modify(USB + DCFG, 0b11, 0b11);
+    // MPSIZ 也在这里设一次：PCGCCTL 恢复后它应该能锁住了。
+    // 手册要求在 ENUMDNE 之后设，两处都设互为保险，且便于 /stat/usb 判读。
+    wr(USB + DIEPCTL0, DIEPCTL_USBAEP | EP0_MPS);
+    wr(USB + DOEPCTL0, DOEPCTL_USBAEP | EP0_MPS);
     modify(USB + GAHBCFG, 1, 1);
     arm_setup();
     modify(USB + DCTL, DCTL_SDIS, 0);
