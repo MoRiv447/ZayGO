@@ -13,6 +13,7 @@ mod cache;
 mod clock;
 mod cli;
 mod dev;
+mod pin;
 mod ctl;
 mod uart;
 mod context;
@@ -41,6 +42,15 @@ const MODE: load::Mode = load::Mode::Cli;
 const USE_PLL: bool = false;
 
 /// 诊断阶段。先用 `Lock` 确认 PLL 参数本身没问题，再改 `Full`。
+/// 是否在每个控制周期翻转 PG7（外部时序观测）。
+pub const PIN_TRACE_RT: bool = true;
+
+/// 是否在时钟切换前后拉高/拉低 PG7（存活指示）。
+///
+/// 用来回答那个一直分不清的问题：切换之后固件是死了，还是只是卡在别处。
+/// 引脚边沿不依赖 RTT、也不依赖调试口，是唯一无歧义的信号。
+pub const PIN_TRACE_CLOCK: bool = false;
+
 const PLL_STAGE: clock::Stage = clock::Stage::Full;
 
 /// 目标频率。
@@ -141,6 +151,9 @@ fn main() -> ! {
     }
 
     time::init();
+
+    // 外部观测点：PG7 配成输出（逻辑分析仪 CH1）
+    pin::init();
 
     // 串口控制台初始化。
     // fCK 传 APB2 时钟：当前 HSI 64MHz、D2PPRE2 分频为 /1（见 clock.rs），

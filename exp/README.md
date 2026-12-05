@@ -454,3 +454,64 @@ producer is visible rather than silent.
 It writes PG7 immediately, in the caller's context, bypassing the queue. It is kept as the
 **control group**: the old, unsafe way. `ls` labels it `直接写 PG7，绕过实时面（对照用）` so nobody
 picks it up by accident.
+
+---
+
+## External timing evidence (logic analyser)
+
+Everything above used **CYCCNT**, i.e. the firmware's own clock vouching for the firmware's own
+punctuality. That is circular. A logic analyser on PG7 gives an **independent timebase**.
+
+### Method
+
+`src/pin.rs` drives PG7 (the on-board blue LED, also broken out to the header). The real-time task
+toggles it on entry, once per control cycle:
+
+```rust
+if crate::PIN_TRACE_RT {
+    crate::pin::toggle();
+}
+```
+
+Toggling rather than pulsing: a narrow pulse of a few cycles falls between samples at any practical
+sample rate, while an edge is always located accurately as long as the sample rate is well above
+the event rate. Consecutive edge spacing is then the control period, and its variation is the
+jitter, both measurable without trusting the firmware.
+
+Capture: `sigrok-cli -d fx2lafw --config samplerate=1m --time 2s -C D0 -o cap.vcd`,
+parsed by `.tmp/vcd_edges.py` (VCD puts the timestamp and the level change on the same line —
+`#1217 0!` — which the first version of the parser got wrong).
+
+### Results
+
+| | A: idle | B: saturated |
+|---|---|---|
+| serial commands during capture | 0 | **2262 in 2.6 s (≈870/s)** |
+| edges | 1997 | 2996 |
+| interval min | 1000 µs | **1000 µs** |
+| interval p50 | 1001 µs | **1001 µs** |
+| interval p99 | 1002 µs | **1002 µs** |
+| interval max | 1002 µs | **1002 µs** |
+| spread | 2 µs | **2 µs** |
+| intervals > 1010 µs | 0 | **0** |
+
+The two columns are identical. At roughly 870 commands per second — far beyond any interactive use
+of a console — the control period does not move at all beyond the same ±1 µs.
+
+### What this does and does not prove
+
+**Proves**: the control period is stable to ±1 µs and is not perturbed by console load. This is
+external observation, not self-report, which is a higher evidence grade than anything in the earlier
+sections.
+
+**Does not prove**: absolute accuracy. The measured period is 1001 µs against a nominal 1000 µs
+(+0.1 %), and the analyser's sample clock has its own error of that order. The *relative* result —
+that load changes nothing — is trustworthy; the absolute figure carries the instrument's tolerance
+with it. Quoting 1001 µs as "the true period" would be over-reading.
+
+### One unfinished check
+
+The second channel was meant to be PA9 (USART1 TX) so the baud rate could be verified against the
+wire. It recorded **one edge in the entire capture** while 1015 commands were being sent — so that
+wire is not on PA9, and the UART baud has not been verified by instrument. It remains verified only
+in the weaker sense that the terminal decodes the stream correctly.

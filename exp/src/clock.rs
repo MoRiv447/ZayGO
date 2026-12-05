@@ -340,9 +340,15 @@ pub fn init(target: Target, stage: Stage) -> Result<u32, &'static str> {
     // 但固件执行时 400/550 都会失败 —— 差别只在"CPU 是否在取指"。
     // 原计划把这几行搬进 RAM 执行，但本工具链下 `link_section` 没能把函数放进 `.data`
     // （.data 始终只有 4 字节），所以该尝试未生效，见文档。
+    if crate::PIN_TRACE_CLOCK {
+        crate::pin::set(true);
+    }
     if !switch_and_wait() {
         modify(RCC_CFGR, CFGR_SW_MASK, 0);
         return Err("切换 SYSCLK 到 PLL1 超时");
+    }
+    if crate::PIN_TRACE_CLOCK {
+        crate::pin::set(false);
     }
     crate::measure::mark(3, 0xC0DE_0008);
     if CLK_VERBOSE {
