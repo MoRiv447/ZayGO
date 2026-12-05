@@ -264,6 +264,9 @@ extern "C" fn rt_task() -> ! {
             crate::pin::toggle();
         }
 
+        // 预算只能由实时面充值 —— 使用者能自己充值的话准入就形同虚设
+        crate::admit::begin_period();
+
         crate::ctl::apply_pending();
 
         load::rt_work();

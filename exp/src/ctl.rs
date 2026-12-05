@@ -82,6 +82,13 @@ pub fn pending() -> u32 {
 ///
 /// 返回 `Some(seq)` 表示已入队；`None` 表示队列满、已丢弃。
 pub fn submit(kind: u8, arg: u32) -> Option<u32> {
+    // 第一道关：准入。预算不够就当场拒绝，请求根本不进队列结构。
+    // 这一句必须在临界区之外 —— 准入是纯记账，不需要互斥，
+    // 把它并进临界区会让每次受理的屏蔽时间白涨一截。
+    if !crate::admit::admit() {
+        return None;
+    }
+
     let mut seq = None;
     let ts = time::now();
 

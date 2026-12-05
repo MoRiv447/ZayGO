@@ -65,6 +65,12 @@ pub static DEVICES: &[Device] = &[
         note: "直接写 PG7，绕过实时面（对照用）",
     },
     Device {
+        path: "/ctl/sched/admit",
+        read: Some(read_admit),
+        write: Some(write_admit),
+        note: "准入控制：每周期受理预算（周期），写 `budget <n>` 调整",
+    },
+    Device {
         path: "/dev/actuator/led/ctl",
         read: Some(read_led_ctl),
         write: Some(write_led_ctl),
@@ -187,6 +193,48 @@ const GPIOG: usize = 0x5802_1800;
 const RCC_AHB4ENR: usize = 0x5802_44E0;
 const ODR: usize = 0x14;
 
+/// `/ctl/sched/admit` 读：预算与受理统计。
+fn read_admit(w: &mut dyn Write) -> Result<(), ()> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let _ = writeln!(
+        w,
+        "budget        {} cycles/period",
+        crate::admit::BUDGET.load(Relaxed)
+    );
+    let _ = writeln!(
+        w,
+        "cost_per_submit {} cycles",
+        crate::admit::SUBMIT_COST_CYCLES
+    );
+    let _ = writeln!(
+        w,
+        "spent_now     {} cycles",
+        crate::admit::SPENT.load(Relaxed)
+    );
+    let _ = writeln!(w, "accepted      {}", crate::admit::ACCEPTED.load(Relaxed));
+    let _ = writeln!(w, "refused       {}", crate::admit::REFUSED.load(Relaxed));
+    Ok(())
+}
+
+/// `/ctl/sched/admit` 写：`budget <周期数>`。
+///
+/// 允许调低到很小，正是为了让"拒绝"这件事可以被观察到 ——
+/// 一个永远不拒绝的限流器是没有被验证过的限流器。
+fn write_admit(cmd: &str, w: &mut dyn Write) -> Result<(), ()> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(rest) = cmd.strip_prefix("budget") else {
+        let _ = writeln!(w, "err: 用法 budget <cycles>");
+        return Ok(());
+    };
+    let Ok(n) = rest.trim().parse::<u32>() else {
+        let _ = writeln!(w, "err: budget 后面要跟一个整数周期数");
+        return Ok(());
+    };
+    crate::admit::BUDGET.store(n, Relaxed);
+    let _ = writeln!(w, "ok, budget = {} cycles/period", n);
+    Ok(())
+}
+
 /// 真正去动引脚。只能由实时任务调用（见 `ctl::apply_pending`）。
 pub fn led_apply(arg: u32) {
     unsafe {
@@ -217,9 +265,29 @@ fn parse_led(cmd: &str) -> Option<u32> {
 /// `/dev/actuator/led/ctl` 写：**只入队**，立刻返回。
 ///
 /// 引脚不会在这里被改动 —— 它在下一个控制周期由实时任务改。
+///
+/// 另支持 `burst <n>`：在同一次调用里连发 n 条，用来观察准入控制的拒绝。
+/// 单条 `on`/`off` 永远触发不了拒绝 —— 从终端每秒最多几十条，
+/// 每条都落在不同控制周期，预算每次都会充值。**必须在一个周期内打满，才看得见拒绝。**
 fn write_led_ctl(cmd: &str, w: &mut dyn Write) -> Result<(), ()> {
+    if let Some(rest) = cmd.strip_prefix("burst") {
+        let Ok(n) = rest.trim().parse::<u32>() else {
+            let _ = writeln!(w, "err: 用法 burst <n>");
+            return Ok(());
+        };
+        let mut ok = 0u32;
+        for _ in 0..n {
+            // 不打印：打印会拉开时间，正是我们想避免的
+            if crate::ctl::submit(crate::ctl::KIND_LED, 2).is_some() {
+                ok += 1;
+            }
+        }
+        let _ = writeln!(w, "burst {}: 受理 {}，拒绝 {}", n, ok, n - ok);
+        return Ok(());
+    }
+
     let Some(arg) = parse_led(cmd) else {
-        let _ = writeln!(w, "err: 只接受 on / off / toggle");
+        let _ = writeln!(w, "err: 只接受 on / off / toggle / burst <n>");
         return Ok(());
     };
     match crate::ctl::submit(crate::ctl::KIND_LED, arg) {

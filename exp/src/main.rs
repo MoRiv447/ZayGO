@@ -15,6 +15,7 @@ mod cli;
 mod dev;
 mod pin;
 mod ctl;
+mod admit;
 mod uart;
 mod context;
 mod crit;

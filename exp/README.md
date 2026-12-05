@@ -515,3 +515,68 @@ The second channel was meant to be PA9 (USART1 TX) so the baud rate could be ver
 wire. It recorded **one edge in the entire capture** while 1015 commands were being sent — so that
 wire is not on PA9, and the UART baud has not been verified by instrument. It remains verified only
 in the weaker sense that the terminal decodes the stream correctly.
+
+
+### Admission control: the first gate, before the queue
+
+Queue-full dropping is the *last* line of defence — the request has already entered the queue
+structure before anyone notices there is no room. Admission control is the *first*: the real-time
+plane declares how much of each period it is willing to spend accepting work, and the untrusted side
+has to fit inside that budget. Refused requests never reach the queue at all.
+
+```rust
+// real-time task, at the top of every period
+crate::admit::begin_period();      // refill
+
+// untrusted side, before touching the queue
+if !crate::admit::admit() { return None; }
+```
+
+**Only the real-time task may refill the budget.** If the caller could top it up itself, admission
+control would be decorative.
+
+### The budget is in cycles, and the cost is declared
+
+Default 400 cycles per period — 5 submissions, about 0.6 % of the 64000-cycle period:
+
+```
+budget          400 cycles/period
+cost_per_submit 80 cycles
+spent_now       0 cycles
+accepted        5
+refused         3
+```
+
+Counting cycles rather than messages matters: the budget then corresponds directly to real-time
+time spent, and changing the message size does not silently change the budget.
+
+### Verified refusal
+
+A budget that never refuses has not been tested, so it is made deliberately small and measured
+against the arithmetic:
+
+| budget | cost | burst | expected accepted | measured |
+|---|---|---|---|---|
+| 400 | 80 | 8 | ⌊400/80⌋ = 5 | **5 accepted, 3 refused** |
+| 160 | 80 | 6 | ⌊160/80⌋ = 2 | **2 accepted, 4 refused** |
+
+`burst <n>` exists for exactly this: from a terminal, requests are seconds apart, so every one lands
+in a different period and gets a fresh budget — refusals are unreachable. **The budget has to be
+exhausted inside a single period before refusal can be observed at all.**
+
+### A declaration that was caught lying
+
+`SUBMIT_COST_CYCLES` was 40, based on a measured 34 cycles for the critical section. After admission
+control was added, `/stat/crit` reported **66**:
+
+```
+site                   budget   observed     viol
+ctl_submit                200         66        0
+```
+
+The declared cost had fallen *below* the real cost, which means the budget arithmetic was
+under-counting by 40 %. It was raised to 80 and the default budget scaled to 400 so the per-period
+capacity stayed at five.
+
+This is the whole point of declaring costs and measuring them separately: the declaration is a
+claim, `/stat/crit` is the check, and when they disagree the claim is wrong.
